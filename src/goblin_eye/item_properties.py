@@ -1,6 +1,7 @@
 """Read static item properties for existing character and item tools."""
 from __future__ import annotations
 import json
+from .item_search import base_stats
 
 
 class ItemProperties:
@@ -21,6 +22,8 @@ class ItemProperties:
             evidence[ref] = {k:row[k] for k in ('source_key','source_version','retrieved_at')}
             evidence[ref].update(source_url=row['url'],dataset_sha256=row['sha256'],limitations=json.loads(row['limitations_json']))
             attributes = json.loads(row['attributes_json'])
+            if row['variant'] in ('gear', 'tooltip'):
+                attributes['stats'] = base_stats(row['variant'], attributes)
             attributes.update(evidence_ref=ref,raw_reference=row['raw_reference'])
             items.setdefault(row['item_id'],{}).setdefault(row['variant'],attributes)
         return items, evidence

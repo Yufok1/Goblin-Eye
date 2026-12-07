@@ -79,6 +79,8 @@ const injectAgent = agentIdx >= 0 ? argv[agentIdx + 1] : '';
 const exitWhenIdle = once || inject !== null;
 const speechAcks = [];
 const controlAcks = [];
+const connectionReports = [];
+let connectionCheckRunning = false;
 const Models = require('./models');
 let companionPublishing = false;
 const companion = new CompanionClient({log,onChange:()=>{if(companionPublishing&&!exitWhenIdle)publishNow();}});
@@ -166,7 +168,7 @@ function saveTranscripts() {
 // run's late progress and reply must not recreate the transcript.
 const forgotten = new Set();
 
-function noteMessage(job, role, text) {
+function noteMessage(job, role, text, macros) {
   if (!job.chat) return;
   if (role === 'user') forgotten.delete(job.chat);
   else if (forgotten.has(job.chat)) return;
@@ -178,6 +180,7 @@ function noteMessage(job, role, text) {
   if (role === 'system' && job.finishStatus) m.status = job.finishStatus;
   if (job.research) m.research = job.research;
   if (role === 'assistant') m.resources = Research.urls(text);
+  if (role === 'assistant' && macros?.length) m.macros = macros;
   if (role === 'assistant' && job.agent) m.agent = job.agent;
   if (role === 'assistant' && job.speech_key) m.speech_key = job.speech_key;
   Continuity.remember(c, m, role === 'assistant' ? job.taskCheckpoint : null);
@@ -310,9 +313,9 @@ function takeMapCommands(job, text) {
 }
 
 // Slot file / Inbox.lua body: see protocol.luaTable.
-function slotFile(globalName, records, urgent = true) {
+function slotFile(globalName, records, urgent = true, macroHistory) {
   const map = Date.now() < mapShareUntil && (urgent || mapLuaSize() <= MAP_PROGRESS_MAX) ? state.map : null;
-  return P.luaTable(globalName, records, { cwd: DEFAULT_CWD, restore: pendingRestore, agent: DEFAULT_AGENT, agents: A.agentIds(), map, speech:speech.info(), speechAcks, catalogs:catalog.wire(),controlAcks });
+  return P.luaTable(globalName, records, { cwd: DEFAULT_CWD, restore: pendingRestore, macroHistory, agent: DEFAULT_AGENT, agents: A.agentIds(), signInAgents: A.signInAgents(), map, speech:speech.info(), speechAcks, catalogs:catalog.wire(),controlAcks,connectionReports });
 }
 
 function addonInstalled() {
@@ -328,16 +331,17 @@ function slotsInstalled() {
 // take the bridge down: capture and agent runs keep working, and the game just
 // won't see replies until `node setup.js` has run and WoW was restarted.
 let warnedNoAddon = false;
-function publishNow(urgent = true) {
+function publishNow(urgent = true, hello = false) {
   lastPublish = Date.now();
   const records = [...live.entries()].slice(-30).map(([key, record]) => {
     const active = running.get(key);
     return record.status === 'working' && active?.job.id === record.id
       ? {...record, activity: activitySnapshot(active.job)} : record;
   });
-  const files = [{file:INBOX_FILE, data:slotFile('WoWAI_Inbox', records, urgent)}];
+  const macroHistory = P.recentMacroOffers(transcripts.chats);
+  const files = [{file:INBOX_FILE, data:slotFile('WoWAI_Inbox', records, urgent, macroHistory)}];
   if (slotsInstalled()) {
-    const body = slotFile('WoWAI_SlotData', records, urgent);
+    const body = slotFile('WoWAI_SlotData', records, urgent, hello ? macroHistory : undefined);
     for (let i = 1; i <= SLOTS; i++) files.push({file:path.join(cfg.addonDir, 'WoWAI_S' + pad3(i), 'Inbox.lua'), data:body});
   }
   // Count committed snapshots, not coalesced callers or failed writes.
@@ -515,14 +519,55 @@ function cancelJobs(control) {
   log(`#${control.id} stop chat ${control.chat} through #${control.cancel}`);
 }
 
+function settingsReport(job, text) {
+  connectionReports.push({session: job.session, chat: job.chat, id: job.id, text});
+  if (connectionReports.length > 16) connectionReports.shift();
+}
+
+async function checkConnection(job, request) {
+  let text;
+  if (connectionCheckRunning) {
+    text = 'Bridge: another connection check is running. Try again when it finishes.';
+  } else {
+    connectionCheckRunning = true;
+    let expectedBuild;
+    try {
+      expectedBuild = fs.readFileSync(path.join(HERE, '../addon/WoWAI/WoWAI.lua'), 'utf8')
+        .match(/^local ADDON_BUILD = "([0-9a-f]{12})"$/m)?.[1];
+    } catch {}
+    try {
+      text = await require('./connection-check').checkConnection({
+        config: cfg, agent: A.normalizeAgent(request.agent) || DEFAULT_AGENT,
+        options: request.options, cwd: resolveCwd(job.cwd), build: request.build, expectedBuild,
+      });
+    } catch (error) {
+      log('connection check:', error.message);
+      text = 'Bridge: the diagnostic could not start. See the bridge log.';
+    } finally {
+      connectionCheckRunning = false;
+    }
+  }
+  settingsReport(job, text);
+}
+
+async function signIn(job, request) {
+  const id = request.agent === '' ? DEFAULT_AGENT : A.normalizeAgent(request.agent);
+  const text = await require('./agent-sign-in').openSignIn(id, {config: cfg, cwd: DEFAULT_CWD});
+  settingsReport(job, text);
+}
+
 function submit(job) {
   if (job.cancel !== undefined) { cancelJobs(job); return; }
   if (alreadyHandled(job)) return;
   if(job.models){
     voiceControlPending=true;
     markHandled(job);saveState();
-    // Catalog lookups stay outside the agent queue and transcript.
-    catalog.request(job).then(async()=>{
+    // Settings controls stay outside the chat queue and transcript.
+    let request;
+    try { request = JSON.parse(job.text || '{}'); } catch {}
+    const action = request?.sign_in === true ? signIn(job, request)
+      : request?.connection_check === true ? checkConnection(job, request) : catalog.request(job);
+    action.then(async()=>{
       controlAcks.push({session:job.session,id:job.id});if(controlAcks.length>32)controlAcks.shift();
       const result=await publishNow();if(result.written>0&&!result.failures.length)signal('ack',job.id,true);
       if(exitWhenIdle)process.exit(result.failures.length?1:0);
@@ -557,7 +602,7 @@ function submit(job) {
     maybeOfferRestore(job);
     // Even an empty set: a client holding layers from a reset bridge must drop them.
     mapShareUntil = Date.now() + MAP_SHARE_MS;
-    publishNow();
+    publishNow(true, true);
     log(`hello from session ${job.session}${pendingRestore ? ' (restore offered)' : ''}`);
     return;
   }
@@ -701,14 +746,17 @@ function runJob(job) {
   let observedActivity = false;
   let settled = false, terminalQueued = false;
 
-  const pushProgress = (line) => {
+  const progressText = () => progress.map(entry => entry.text).join('\n');
+  const pushProgress = (line, stepId) => {
     if (job.cancelled || job.finished || settled) return;
     line = Continuity.extractTask(line).text;
     if (!line) return;
-    progress.push(line);
+    const entry = stepId === undefined ? null : progress.find(entry => entry.id === stepId);
+    if (entry) entry.text = line;
+    else progress.push({id: stepId, text: line});
     while (progress.length > 40) progress.shift();
     beat(job);
-    publish(key, { chat: job.chat, id: job.id, status: 'working', text: progress.join('\n'), activity:activitySnapshot(job), research: journal.wire(), cwd, session: sessionId, agent: agentId }, false);
+    publish(key, { chat: job.chat, id: job.id, status: 'working', text: progressText(), activity:activitySnapshot(job), research: journal.wire(), cwd, session: sessionId, agent: agentId }, false);
   };
   if (agent.stream === 'text') pushProgress(`${agent.name} is working (no live progress)`);
   if (input.note) notes.push(input.note);
@@ -716,7 +764,7 @@ function runJob(job) {
   const keepalive = setInterval(() => {
     if (job.finished || job.cancelled || settled) return;
     beat(job);
-    publish(key, { chat:job.chat, id:job.id, status:'working', text:progress.join('\n') || 'Waiting for the next agent update.', activity:activitySnapshot(job), research:journal.wire(), cwd, session:sessionId, agent:agentId }, false);
+    publish(key, { chat:job.chat, id:job.id, status:'working', text:progressText() || 'Waiting for the next agent update.', activity:activitySnapshot(job), research:journal.wire(), cwd, session:sessionId, agent:agentId }, false);
   }, 45000);
 
   const handleLine = (line) => {
@@ -725,10 +773,12 @@ function runJob(job) {
     try { ev = JSON.parse(line); } catch { return; }
     if (!ev || typeof ev !== 'object') return;
     noteActivity(job);
-    if (journal.feed(ev, agentId)) {
+    const toolRecorded = journal.feed(ev, agentId);
+    if (toolRecorded) {
       observedActivity = true;
       const current = journal.lastUpdated;
-      pushProgress(`${current.status === 'running' ? 'Checking' : current.status === 'error' ? 'Failed' : 'Checked'}: ${current.name}`);
+      pushProgress(`${current.status === 'running' ? 'Checking' : current.status === 'error' ? 'Failed' : 'Checked'}: ${current.name}`,
+        agentId === 'agy' ? current.id : undefined);
     }
     let r;
     try {
@@ -746,7 +796,11 @@ function runJob(job) {
     }
     if (r.session) { sessionId = r.session; observedActivity = true; }
     if (r.progress.length) observedActivity = true;
-    for (const p of r.progress) pushProgress(p);
+    if (agentId !== 'agy' || !toolRecorded) {
+      const index = ev.step_update?.step_index;
+      const stepId = agentId === 'agy' && Number.isSafeInteger(index) ? String(index) : undefined;
+      for (const p of r.progress) pushProgress(p, stepId);
+    }
     for (const d of r.denied) denied.add(d);
     notes.push(...r.notes);
     if (r.done) {
@@ -784,10 +838,13 @@ function runJob(job) {
   });
   child.stderr.on('data', (chunk) => { stderr = (stderr + chunk).slice(-65536); });
 
+  const timeLimit = cfg.timeoutMs || 1800000;
   const timer = setTimeout(() => {
-    log(`${tag} timed out after ${cfg.timeoutMs} ms, killing`);
+    if (settled || job.finished) return;
+    log(`${tag} timed out after ${timeLimit} ms, killing`);
+    settleRun(null, true);
     killTree(child);
-  }, cfg.timeoutMs || 1800000);
+  }, timeLimit);
 
   const cleanup = () => {
     clearTimeout(timer);
@@ -815,14 +872,20 @@ function runJob(job) {
     finish(job, 'error', `Could not start ${agent.name} (${cmd.file}): ${err.message}\nSet agents.${agentId}.path in config.json.`);
   });
 
-  function settleRun(code) {
+  function settleRun(code, timedOut = false) {
     if (settled) return;
     cleanup();
     const diagnostics = readDiagnostics();
     if (job.cancelled) { finish(job, 'stopped', 'Stopped by you. Send a new message when ready.'); return; }
     if (job.finished) return;
-    if (buffer.trim()) { handleLine(buffer.trim()); buffer = ''; }
-    if (typeof parser.finish === 'function') {
+    if (timedOut) {
+      const minutes = timeLimit % 60000 === 0;
+      const count = timeLimit / (minutes ? 60000 : 1000);
+      const unit = minutes ? 'minute' : 'second';
+      result = {text: `The bridge timed out after ${count} ${unit}${count === 1 ? '' : 's'} waiting for a final reply from ${agent.name}.`, error: true};
+      buffer = '';
+    } else if (buffer.trim()) { handleLine(buffer.trim()); buffer = ''; }
+    if (!timedOut && typeof parser.finish === 'function') {
       try {
         const r = parser.finish({ stdout: stdoutText, stderr, code, diagnostics });
         if (r && r.session) { sessionId = r.session; observedActivity = true; }
@@ -834,7 +897,7 @@ function runJob(job) {
     }
     if (buffer.trim()) handleLine(buffer.trim());
     settled = true;
-    if (Continuity.missingSession({resume, retried: job.resumeRecoveryAttempted,
+    if (!timedOut && Continuity.missingSession({resume, retried: job.resumeRecoveryAttempted,
         code, result, stderr: stderr + '\n' + diagnostics, activity: observedActivity})) {
       job.resumeRecoveryAttempted = true;
       delete state.sessions[skey]; delete state.sessions[key];
@@ -871,6 +934,9 @@ async function finish(job, status, text, session, denied) {
   if (job.finished) return; // spawn failures fire both 'error' and 'close'
   job.finished = true;
   job.finishStatus = status;
+  if (status === 'error' && job.agent === 'claude' && /^Not logged in\b/i.test(text) && A.signInAgents().includes('claude')) {
+    text = 'Claude is signed out in the WoWAI profile. Open Chat settings, select Claude, and click Sign in.';
+  }
   markHandled(job);
   saveState();
   // A finished reply ends with the "TL;DR:" block the system prompt asks for:
@@ -904,7 +970,7 @@ async function finish(job, status, text, session, denied) {
     macros = m.macros;
     summary = P.stripMacroBlocks(summary);
   }
-  noteMessage(job, status === 'done' ? 'assistant' : 'system', status === 'error' ? 'Bridge error: ' + text : text);
+  noteMessage(job, status === 'done' ? 'assistant' : 'system', status === 'error' ? 'Bridge error: ' + text : text, macros);
   const delivered = await publish(chatKey(job), { chat: job.chat, id: job.id, status, text, summary, speech_key:job.speech_key, research: job.research, resources: Research.urls(text), cwd: job.cwd, session, denied, macros, agent: job.agent || '' }, true);
   // Keep the durable marker until the final snapshot has actually been written.
   // A crash during publication must also release the old pending UI on restart.

@@ -18,6 +18,10 @@ from .base import AdapterCapability, ImportResult
 from .lua_literals import LuaLiteralReader
 
 SOURCE_KEY = "local-ahledger"
+REQUIRED_SCAN_FIELDS = frozenset(("realm", "faction", "region", "ts", "build", "addon", "full", "count", "data"))
+# AHledger 0.15.1 records how it obtained a realm name. A realm-less scan can
+# carry a chosen ruleset, which does not identify the local realm.
+OPTIONAL_SCAN_FIELDS = frozenset(("server", "realmBy", "ruleset"))
 LIMITATIONS = (
     "Zero buyout means no buyout, not a free item. The bid field is retained as supplied by the addon.",
     "The source claims a full scan but does not retain its skipped-row count; completeness is unverified.",
@@ -44,8 +48,7 @@ def parse_scan_file(path: Path) -> list[dict]:
         raise ValueError("Expected sequential saved scans")
     scans = []
     for raw in section.values():
-        required = {"realm", "faction", "region", "ts", "build", "addon", "full", "count", "data"}
-        if not isinstance(raw, dict) or set(raw) != required:
+        if not isinstance(raw, dict) or not REQUIRED_SCAN_FIELDS <= raw.keys() <= REQUIRED_SCAN_FIELDS | OPTIONAL_SCAN_FIELDS:
             raise ValueError("Unreviewed scan schema")
         if type(raw["ts"]) is not int or raw["ts"] <= 0 or type(raw["count"]) is not int or raw["count"] <= 0:
             raise ValueError("Invalid scan timestamp or count")
@@ -57,6 +60,12 @@ def parse_scan_file(path: Path) -> list[dict]:
             raise ValueError("Missing scan build, addon or auction data")
         if raw["faction"] not in ("Alliance", "Horde", "unknown") and raw["faction"].strip():
             raise ValueError("Unexpected faction value")
+        if "server" in raw and (type(raw["server"]) is not int or not 0 < raw["server"] < 2**63):
+            raise ValueError("Invalid AHledger server number")
+        if "realmBy" in raw and (raw["realmBy"] not in ("server", "records") or not raw["realm"].strip()):
+            raise ValueError("Invalid AHledger realm provenance")
+        if "ruleset" in raw and (raw["ruleset"] not in ("normal", "pvp", "rp", "rppvp", "hardcore") or raw["realm"].strip()):
+            raise ValueError("Invalid AHledger realm-less ruleset")
         rows = []
         for token in raw["data"].split(";"):
             if not re.fullmatch(r"\d+:\d+:\d+:\d+:[0-4]", token):
@@ -89,7 +98,7 @@ class LocalAHLedgerAdapter:
         input_types=("AHledger.lua database v2 scan section",),
         supplies=("individual auction rows", "stack quantities", "buyout and bid amounts", "scan identity and timestamp"),
         needs=("real saved AHledger scan",), documentation_url="https://www.curseforge.com/wow/addons/ahledger",
-        notes="Reviewed saved scan schema v2. Schema compatibility is distinct from testing populated scans from an installed addon release. No uploads; no inventory/settings import; completeness unverified.")
+        notes="Reviewed saved scan schema v2, including AHledger 0.15.1's server, realm provenance and realm-less ruleset fields. No uploads, inventory or settings import. Completeness is unverified.")
 
     def import_file(self, database: Database, path: Path) -> ImportResult:
         scans = parse_scan_file(path)

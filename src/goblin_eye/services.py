@@ -22,6 +22,7 @@ from goblin_eye.characters import CharacterStore
 from goblin_eye.companion import CompanionStore
 from goblin_eye.history import MarketHistory
 from goblin_eye.research_queries import ResearchQueries
+from goblin_eye.mob_valuation import MobValuation, vendor_price
 from goblin_eye.auction_policy import context as auction_context
 from goblin_eye.ingestion.professiondb import ProfessionDBAdapter
 from goblin_eye.ingestion.foreverguide import ForeverGuideAdapter
@@ -31,6 +32,7 @@ from goblin_eye.ingestion.questiedb import QuestieDbAdapter
 from goblin_eye.ingestion.mapzeroth import MapzerothAdapter
 from goblin_eye.ingestion.ahledger_local import LocalAHLedgerAdapter
 from goblin_eye.ingestion.alts_forever import AltsForeverAdapter
+from goblin_eye.ingestion.loot_catalogs import DropTablesAdapter, EverlookCatalogAdapter
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -42,6 +44,30 @@ def project_path(relative: str) -> Path:
 
 def initialize_database(database: Database) -> None:
     database.migrate(project_path("migrations"))
+    from goblin_eye.ingestion.classic_profiles import backfill_profiles
+    backfill_profiles(database)
+
+
+def _price_observation_rollups(connection):
+    """Read price history once for both source and market diagnostics."""
+    by_source = {}
+    by_market = {}
+    # Both legacy indexes require lookups into the large table for timestamps.
+    # A sequential grouped read produces the two diagnostics together.
+    groups = connection.execute("""
+        SELECT p.source_id,p.market_id,COUNT(*) record_count,
+            MAX(p.observed_date) latest_aggregate_date,
+            MAX(CASE WHEN p.source_id=(SELECT id FROM sources WHERE source_key='local-auctionator')
+                THEN p.observed_date||'T00:00:00+00:00' ELSE p.source_modified_at END) latest_source_observation
+        FROM price_observations p NOT INDEXED GROUP BY p.source_id,p.market_id
+    """)
+    for row in groups:
+        source_id = row["source_id"]
+        count, observed = by_source.get(source_id, (0, ""))
+        by_source[source_id] = (count + row["record_count"], max(observed, row["latest_source_observation"] or ""))
+        market_id = row["market_id"]
+        by_market[market_id] = max(by_market.get(market_id, ""), row["latest_aggregate_date"])
+    return by_source, by_market
 
 
 class ResearchService:
@@ -53,6 +79,7 @@ class ResearchService:
         self.companion = CompanionStore(database)
         self.history = MarketHistory(database)
         self.research = ResearchQueries(database)
+        self.mob_valuation = MobValuation(database)
 
     def companion_context(self) -> dict[str, Any]:
         """One bounded starting point for a fresh agent conversation."""
@@ -80,8 +107,6 @@ class ResearchService:
             ("item", "items", "id", "name"),
             ("recipe", "recipes", "id", "name"),
             ("vendor", "vendors", "id", "name"),
-            ("mob", "mobs", "id", "name"),
-            ("camp", "camps", "id", "name"),
         )
         with self.database.transaction() as connection:
             for entity_type, table, id_column, name_column in specs:
@@ -121,7 +146,7 @@ class ResearchService:
         if not query.strip(): return dict(records=[],total=0,limit=limit,offset=offset)
         parts=[]
         for kind,table,key in (('item','items','id'),('recipe','recipes','id'),('vendor','vendors','id'),
-                               ('mob','mobs','id'),('camp','camps','id'),('item','item_observations','item_id')):
+                               ('item','item_observations','item_id')):
             parts.append(f'''SELECT '{kind}' entity_type,e.{key} entity_id,e.name,e.retrieved_at,e.game_build,
                 e.confidence,e.evidence_kind,e.raw_reference,s.source_key,s.name source_name,s.url source_url,s.trust_rank
                 FROM {table} e JOIN sources s ON s.id=e.source_id WHERE instr(lower(e.name),lower(?))>0''')
@@ -291,11 +316,6 @@ class ResearchService:
                 "SELECT id, name, profession, kind, output_quantity FROM recipes WHERE output_item_id=?",
                 (item_id,),
             ).fetchall()
-            loot = connection.execute(
-                """SELECT m.id mob_id, m.name mob_name, le.drop_probability,
-                le.min_quantity, le.max_quantity FROM loot_entries le
-                JOIN mobs m ON m.id=le.mob_id WHERE le.item_id=?""", (item_id,)
-            ).fetchall()
             prices = connection.execute(
                 """SELECT po.observed_date, po.source_modified_at, po.item_key,
                 po.current_min_unit_copper, po.daily_min_unit_copper,
@@ -308,6 +328,19 @@ class ResearchService:
             ).fetchall()
             result = dict(item or observed_item) if (item or observed_item) else {"item_id": item_id, "name": None}
             result["item_id"] = item_id
+            catalog_price = vendor_price(connection, item_id)
+            if catalog_price is not None:
+                result["vendor_price_evidence"] = catalog_price
+                hint = connection.execute("""SELECT source,source_ids,best_rate_pct FROM catalog_loot_hints
+                    WHERE dataset_id=? AND item_id=?""", (catalog_price["dataset_id"], item_id)).fetchone()
+                if hint and hint["source_ids"]:
+                    links = [key.strip() for key in hint["source_ids"].split(",")]
+                    result["catalog_source_hint"] = dict(source=hint["source"], source_ids=links[:20],
+                        source_id_count=len(links), best_rate_pct=hint["best_rate_pct"],
+                        game_build=catalog_price["game_build"], document_id=catalog_price["document_id"],
+                        interpretation="Item-level best rate. Additional listed sources have no assigned rate here.")
+                if result.get("vendor_sell_copper") is None:
+                    result["vendor_sell_copper"] = catalog_price["vendor_sell_copper"]
             result['item_properties'] = properties
             result['identity_selection_policy'] = 'Source trust rank, newest retrieval, confidence, deterministic tie. Build applicability must be checked; world relationship names remain source-specific.'
             result['price_observation_limit'] = 500
@@ -321,7 +354,6 @@ class ResearchService:
                 listings=[dict(row) for row in listings],
                 recipes_using=[dict(row) for row in recipes_using],
                 recipes_making=[dict(row) for row in recipes_making],
-                loot_sources=[dict(row) for row in loot],
                 price_observations=[dict(row) for row in prices],
                 recipe_relationships={
                     "produces": self.graph.recipes(item_id, "produces"),
@@ -393,18 +425,6 @@ class ResearchService:
                     break
         return matches
 
-    def farming(self) -> list[dict[str, Any]]:
-        with self.database.transaction() as connection:
-            rows = connection.execute(
-                """SELECT c.id, c.name, c.zone, c.centroid_x, c.centroid_y, c.travel_notes,
-                c.retrieved_at, c.game_build, c.content_phase, c.confidence, c.evidence_kind,
-                c.raw_reference, s.source_key, s.url source_url, COUNT(cs.spawn_id) spawn_count
-                FROM camps c JOIN sources s ON s.id=c.source_id
-                LEFT JOIN camp_spawns cs ON cs.camp_id=c.id GROUP BY c.id
-                ORDER BY c.confidence DESC, c.name"""
-            ).fetchall()
-        return [dict(row) for row in rows]
-
     def source_health(self, section='summary', limit=20, offset=0):
         from goblin_eye.validation import integer
         from goblin_eye.agent_responses import discovery_page
@@ -432,12 +452,12 @@ class ResearchService:
 
     def sources(self) -> dict[str, Any]:
         with self.database.transaction() as connection:
+            prices_by_source, dates_by_market = _price_observation_rollups(connection)
             watched_files = [dict(row) for row in connection.execute(
                 'SELECT * FROM watched_files ORDER BY path')]
             sources = [dict(row) for row in connection.execute(
                 """SELECT s.*,
                 (SELECT COUNT(*) FROM snapshots sn WHERE sn.source_id=s.id) snapshot_count,
-                (SELECT COUNT(*) FROM price_observations po WHERE po.source_id=s.id) price_record_count,
                 (SELECT COUNT(*) FROM item_observations io WHERE io.source_id=s.id) item_record_count,
                 (SELECT COUNT(*) FROM source_documents sd WHERE sd.source_id=s.id) cached_document_count,
                 CASE WHEN s.source_key='local-alts-forever' THEN (SELECT count(*) FROM item_instance_facts) ELSE 0 END item_instance_record_count,
@@ -456,22 +476,24 @@ class ResearchService:
                  WHERE rd.source_id=s.id AND rd.active=1) travel_edge_count,
                 (SELECT COUNT(*) FROM auction_rows a JOIN snapshots sn ON sn.id=a.snapshot_id
                  WHERE sn.source_id=s.id) auction_row_count,
-                NULLIF(MAX(
-                    COALESCE((SELECT MAX(sn.captured_at) FROM snapshots sn WHERE sn.source_id=s.id), ''),
-                    COALESCE((SELECT MAX(CASE WHEN s.source_key='local-auctionator' THEN po.observed_date||'T00:00:00+00:00' ELSE po.source_modified_at END) FROM price_observations po WHERE po.source_id=s.id), '')
-                ), '') newest_snapshot
+                (SELECT MAX(sn.captured_at) FROM snapshots sn WHERE sn.source_id=s.id) latest_listing_scan
                 FROM sources s ORDER BY s.trust_rank, s.name"""
             )]
+            for source in sources:
+                count, observed = prices_by_source.get(source["id"], (0, ""))
+                source["price_record_count"] = count
+                source["newest_snapshot"] = max(source.pop("latest_listing_scan") or "", observed) or None
             from goblin_eye.freshness import evidence_freshness
             freshness = evidence_freshness(connection, self.settings.market_key, self.settings.stale_after_hours)
             markets = [dict(row) for row in connection.execute(
-                """SELECT m.market_key,m.name,m.region,m.ruleset,m.faction,m.is_verified,
+                """SELECT m.id,m.market_key,m.name,m.region,m.ruleset,m.faction,m.is_verified,
                 (SELECT MAX(captured_at) FROM snapshots WHERE market_id=m.id) latest_listing_scan,
                 (SELECT MAX(observed_at) FROM market_captures WHERE market_id=m.id) latest_precise_price_capture,
-                (SELECT MAX(observed_date) FROM price_observations WHERE market_id=m.id) latest_aggregate_date,
                 (SELECT MAX(retrieved_at) FROM market_captures WHERE market_id=m.id) latest_capture_import
                 FROM markets m ORDER BY m.name"""
             )]
+            for market in markets:
+                market["latest_aggregate_date"] = dates_by_market.get(market.pop("id"))
         from goblin_eye.ingestion.bounded import WATCHERS
         from goblin_eye.ingestion.discovery import discover_addon_paths
         unconnected_addons = []
@@ -526,7 +548,7 @@ class ResearchService:
                          ForeverGuideDungeonAdapter.capability.to_dict(),
                          QuestieDbAdapter.capability.to_dict(), MapzerothAdapter.capability.to_dict(),
                          LocalAHLedgerAdapter.capability.to_dict(), AltsForeverAdapter.capability.to_dict()]
-            + [NormalizedJsonAdapter.capability.to_dict()]
+            + [adapter.capability.to_dict() for adapter in (NormalizedJsonAdapter, DropTablesAdapter, EverlookCatalogAdapter)]
             + [adapter.capability.to_dict() for adapter in PROVIDER_ADAPTERS],
         }
 
@@ -623,12 +645,13 @@ class ResearchService:
             "auctionator_price_history_connected": local_price_count > 0,
         }
 
-    def summary(self) -> dict[str, Any]:
-        source_health = self.sources()
+    def summary(self, *, source_health: dict[str, Any] | None = None) -> dict[str, Any]:
+        if source_health is None:
+            source_health = self.sources()
         with self.database.transaction() as connection:
             counts = {
                 table: connection.execute(f"SELECT COUNT(*) count FROM {table}").fetchone()["count"]
-                for table in ("items", "item_observations", "recipes", "vendors", "mobs", "camps",
+                for table in ("items", "item_observations", "recipes", "vendors",
                               "snapshots", "listings", "price_observations", "source_documents",
                               "research_datasets", "recipe_facts", "reagent_facts", "world_entity_facts", "acquisition_facts",
                               "travel_nodes", "travel_edges", "auction_rows", "item_instance_facts",

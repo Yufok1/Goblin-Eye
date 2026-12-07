@@ -41,7 +41,38 @@ function normalizeCodexEvent(ev) {
   if (!item.text && Array.isArray(item.content)) item.text = item.content.filter(c => canonical(c.type) === 'text').map(c => c.text || '').join('\n');
   return { ...ev, type, item };
 }
+function agyMcpName(step) {
+  if (step?.tool_name !== 'call_mcp_tool') return '';
+  const {ServerName: server, ToolName: tool} = step.tool_info?.parameters || {};
+  const name = value => typeof value === 'string' && /^[a-z0-9_.-]{1,120}$/i.test(value);
+  if (!name(tool)) return '';
+  return name(server) ? server + '.' + tool : tool;
+}
+function agyEvents(ev) {
+  const step = ev.step_update;
+  const name = agyMcpName(step);
+  if (step?.step_type !== 'tool' || !name || !Number.isSafeInteger(step.step_index) || step.step_index < 0) return [];
+  const terminal = ['DONE', 'FAILED', 'ERROR', 'CANCELLED'].includes(step.state);
+  if (step.state !== 'ACTIVE' && !terminal) return [];
+  const decode = value => {
+    if (typeof value === 'string') {
+      try { return JSON.parse(value); } catch {}
+    }
+    return value;
+  };
+  const info = step.tool_info;
+  const result = decode(step.output ?? info.output);
+  const failure = terminal && (step.state !== 'DONE' || !!info.error || result?.isError === true);
+  return [{
+    id: String(step.step_index), name,
+    status: failure ? 'error' : terminal ? 'completed' : 'running',
+    input: decode(info.parameters.Arguments), result, error: info.error,
+    durationMs: Number.isFinite(step.duration_seconds) && step.duration_seconds >= 0
+      ? step.duration_seconds * 1000 : undefined,
+  }];
+}
 function events(ev, agent = 'codex') {
+  if (agent === 'agy') return agyEvents(ev);
   if (agent === 'kilo' && ev.type === 'tool_use' && ev.part?.type === 'tool') {
     const p=ev.part,s=p.state||{},t=s.time||{};
     const status=['error','denied','rejected'].includes(s.status)?'error':s.status==='completed'?'completed':'running';
@@ -159,4 +190,4 @@ class Journal {
   }
   full() { return [...this.calls.values()]; }
 }
-module.exports = { Journal, events, normalizeCodexEvent, printable, urls, resources, preview, resultSummary };
+module.exports = { Journal, events, agyMcpName, normalizeCodexEvent, printable, urls, resources, preview, resultSummary };

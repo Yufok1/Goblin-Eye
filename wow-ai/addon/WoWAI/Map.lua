@@ -343,7 +343,9 @@ end
 
 local function BuildNavigator()
 	nav = CreateFrame("Frame", "WoWAINavigator", UIParent, "BackdropTemplate")
-	nav:SetSize(250, 44)
+	local width = math.min(420, UIParent:GetWidth() - 16)
+	nav:SetSize(width, 54)
+	nav:SetClampedToScreen(true)
 	nav:SetBackdrop({ bgFile = "Interface\\Tooltips\\UI-Tooltip-Background", edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border", tile = true, tileSize = 16, edgeSize = 12, insets = { left = 3, right = 3, top = 3, bottom = 3 } })
 	nav:SetBackdropColor(0, 0, 0, 0.7)
 	local p = DB().navPos
@@ -364,16 +366,18 @@ local function BuildNavigator()
 	nav.arrow:SetSize(34, 34)
 	nav.arrow:SetPoint("LEFT", 6, 0)
 	nav.arrow:SetTexture(ARROW)
-	nav.title = nav:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-	nav.title:SetPoint("TOPLEFT", 46, -7)
-	nav.title:SetPoint("RIGHT", -8, 0)
+	nav.title = nav:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+	nav.title:SetPoint("TOPLEFT", 48, -9)
+	nav.title:SetWidth(width - 60)
 	nav.title:SetJustifyH("LEFT")
-	nav.title:SetWordWrap(false)
-	nav.text = nav:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	nav.text:SetPoint("BOTTOMLEFT", 46, 8)
-	nav.text:SetPoint("RIGHT", -8, 0)
+	nav.title:SetWordWrap(true)
+	nav.title:SetNonSpaceWrap(true)
+	nav.text = nav:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+	nav.text:SetPoint("TOPLEFT", nav.title, "BOTTOMLEFT", 0, -4)
+	nav.text:SetWidth(width - 60)
 	nav.text:SetJustifyH("LEFT")
-	nav.text:SetWordWrap(false)
+	nav.text:SetWordWrap(true)
+	nav.text:SetNonSpaceWrap(true)
 	nav:SetScript("OnEnter", function(self)
 		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
 		GameTooltip:AddLine("Route")
@@ -395,24 +399,26 @@ function M.UpdateNavigator()
 	if not l then if nav then nav:Hide() end return end
 	if not nav then BuildNavigator() end
 	nav:Show()
-	nav.title:SetText(string.format("%d/%d  %s", i, #l.points, p[4] ~= "" and p[4] or l.title))
+	local title = string.format("%d/%d  %s", i, #l.points, p[4] ~= "" and p[4] or l.title)
 	local dist, bearing = Heading(p)
+	local detail = l.title
 	if not dist and type(bearing) == "string" then
 		nav.arrow:Hide()
-		nav.text:SetText(bearing)
-		return
-	end
-	nav.arrow:Show()
-	local facing = Try(GetPlayerFacing)
-	if facing and bearing then nav.arrow:SetRotation(bearing - facing) else nav.arrow:SetRotation(0) end
-	if dist then
-		nav.text:SetText(string.format("%d yd  |cff888888%s|r", math.floor(dist + 0.5), l.title))
-		if dist <= ARRIVE_YARDS then
-			Try(PlaySound, SOUNDKIT and SOUNDKIT.MAP_PING or 3175)
-			M.Step(1, true)
-		end
+		detail = bearing
 	else
-		nav.text:SetText(l.title)
+		nav.arrow:Show()
+		local facing = Try(GetPlayerFacing)
+		if facing and bearing then nav.arrow:SetRotation(bearing - facing) else nav.arrow:SetRotation(0) end
+		if dist then detail = string.format("%d yd  |cffaaaaaa%s|r", math.floor(dist + 0.5), l.title) end
+	end
+	if nav.title:GetText() ~= title or nav.text:GetText() ~= detail then
+		nav.title:SetText(title)
+		nav.text:SetText(detail)
+		nav:SetHeight(math.max(54, math.ceil(nav.title:GetStringHeight() + nav.text:GetStringHeight()) + 22))
+	end
+	if dist and dist <= ARRIVE_YARDS then
+		Try(PlaySound, SOUNDKIT and SOUNDKIT.MAP_PING or 3175)
+		M.Step(1, true)
 	end
 end
 

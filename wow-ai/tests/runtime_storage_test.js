@@ -105,6 +105,43 @@ test('manual login uses the same private environment and literal arguments witho
     }});
   assert.equal(code, 0);
 });
+test('WoWAI sign-in opens the configured provider in its private profile', async () => {
+  const {main} = require('../bridge/agent-profile');
+  const A = require('../bridge/agents');
+  const env = {CLAUDE_CONFIG_DIR: 'D:\\runtime\\home\\.claude'};
+  const config = {agents: {claude: {path: process.execPath}}};
+  const code = main(['--sign-in', 'claude', '--dangerously-skip-permissions'], {
+    activate: () => env, agents: A, config: () => config, spawnSync: (file, args, options) => {
+      assert.equal(file, process.execPath);
+      assert.deepEqual(args, ['auth', 'login']);
+      assert.equal(options.env, env);
+      assert.equal(options.stdio, 'inherit');
+      assert.equal(options.shell, undefined);
+      return {status: 0};
+    },
+  });
+  assert.equal(code, 0);
+
+  const {EventEmitter} = require('events');
+  const {PassThrough} = require('stream');
+  const {openSignIn} = require('../bridge/agent-sign-in');
+  const child = new EventEmitter();
+  child.stdout = new PassThrough();
+  const opts = {config, cwd: process.cwd(), platform: 'win32', start: (file, args, options) => {
+    assert.ok(args[2].includes('CREATE_NEW_CONSOLE'));
+    assert.equal(args[3], process.execPath);
+    assert.ok(args[4].endsWith('agent-profile.js'));
+    assert.deepEqual(args.slice(5), ['--sign-in', 'claude']);
+    assert.equal(options.shell, undefined);
+    return child;
+  }};
+  const report = openSignIn('claude', opts);
+  assert.match(await openSignIn('claude', opts), /already open/);
+  child.stdout.write('opened\r\n');
+  assert.match(await report, /sign-in opened/);
+  child.emit('close', 0);
+  assert.match(await openSignIn('hermes', opts), /unavailable/);
+});
 test('credential protection must succeed before any sign-in data can be copied', t => {
   const f = fixture(t), source = {USERPROFILE: f.source};
   put(path.join(f.source, '.codex/auth.json'), 'fixture-auth');

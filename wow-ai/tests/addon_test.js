@@ -183,8 +183,99 @@ test('cached settings paginate and filter locally, survive reload and reject par
  vm.run('WoWAI.ReceiveModelCatalogs({{agent="codex",status="ready",items={}}}); WoWAI.ReceiveModelCatalogs({{complete=true,agent="codex",status="loading",items={}}})');
  assert.equal(vm.num('#WoWAIDB.modelCatalogs.codex.items'),27);
  vm.run('WoWAIDB.settings.mode="reload";WoWAI.ShowChatSettings();WoWAI.RequestModels(nil,"",2,true,false)');
- assert.equal(vm.num('WoWAIDB.lastSeq'),seq);assert.equal(vm.evaluate('WoWAIDB.outbox'),null);
+ assert.equal(vm.num('WoWAIDB.lastSeq'),seq+1);
+ assert.equal(vm.evaluate('STUB.reloaded'),'true');
+ assert.equal(vm.evaluate('WoWAIDB.outbox.models'),'true');
+ assert.deepEqual(JSON.parse(Buffer.from(vm.evaluate('WoWAIDB.outbox.text'),'hex')), {agent:'codex',refresh:true,complete:true});
+ vm.run('WoWAI.ReceiveModelCatalogs({{chat=WoWAIDB.chats[1].id,agent="codex",request_id=WoWAIDB.outbox.id,status="ready"}})');
+ assert.equal(vm.evaluate('WoWAIDB.outbox'),null);
  const saved=vm.evaluate('WoWAIDB.modelCatalogs.codex.status');assert.equal(saved,'ready');
+});
+
+test('Check updates sends an AGY catalog control and keeps the saved list on failure',()=>{
+ const vm=newVM();login(vm);connect(vm);
+ vm.run('WoWAI.SetAgent("agy");WoWAI.ReceiveModelCatalogs({{complete=true,agent="agy",status="ready",items={},catalog_total=0,fetched_at=1700001000}});WoWAI.ShowChatSettings()');
+ vm.run('for _,f in ipairs(STUB.frames) do if f.text=="Check updates" then f.scripts.OnClick(f) end end');
+ const P=require('../bridge/protocol'),frame=decodeStrip(vm);
+ const job=P.jobsFromStrip(frame.id,frame.text).find(j=>j.models);
+ assert.deepEqual(JSON.parse(job.text),{agent:'agy',refresh:true,complete:true});
+ assert.equal(vm.evaluate('WoWAIDB.chats[1].pendingId'),null);
+ vm.run('local _,_,_,_,_,_,pending=WoWAI.ChatSettingsContext();PENDING=pending');
+ assert.equal(vm.evaluate('PENDING'),'true');
+ vm.run('WoWAI.ReceiveModelCatalogs({{chat=WoWAIDB.chats[1].id,agent="agy",request_id='+job.id+',status="error"},{complete=true,agent="agy",status="error",error="Provider offline",items={}}})');
+ vm.run('local _,_,view,_,_,_,pending=WoWAI.ChatSettingsContext();VIEW=view;PENDING=pending');
+ assert.notEqual(vm.evaluate('PENDING'),'true');
+ assert.equal(vm.evaluate('VIEW.status'),'ready');
+ assert.equal(vm.evaluate('VIEW.error'),'Provider offline');
+});
+
+test('explicit settings controls round trip through the bridge into addon settings',()=>{
+ const {bridgeFixture}=require('./bridge-fixture');
+ const {root,cfg,configFile,run}=bridgeFixture();
+ const cli=path.join(root,'fake-agy.js');
+ fs.writeFileSync(cli,`
+  if(process.argv.includes('models')){
+   for(let i=1;i<=12;i++)console.log('model-'+i+'\\tModel '+i);
+  }else{
+   const nonce=process.env.GOBLIN_EYE_CONNECTION_NONCE;
+   if(!nonce || process.argv.includes('--dangerously-skip-permissions'))process.exit(1);
+   if(process.argv.includes('signed-out')){
+    console.log(JSON.stringify({event:'result',result:{status:'ERROR',response:'Not logged in'}}));
+    process.exit(1);
+   }
+   const receipt=require('crypto').createHash('sha256').update(nonce).digest('hex').slice(0,24);
+   console.log(JSON.stringify({event:'result',result:{status:'SUCCESS',response:receipt}}));
+  }
+ `);
+ fs.writeFileSync(configFile,JSON.stringify({...cfg,agent:'agy',backgroundModelDiscovery:false,agents:{agy:{path:cli}}}));
+
+ const vm=newVM();
+ login(vm);
+ vm.run('WoWAI.SetAgent("agy");WoWAIDB.settings.mode="reload";WoWAI.ShowChatSettings()');
+ const click=label=>vm.run(`for _,f in ipairs(STUB.frames) do if f.text==${JSON.stringify(label)} then f.scripts.OnClick(f) end end`);
+ function deliver() {
+  const id=vm.num('WoWAIDB.outbox.id');
+  assert.ok(id>0);
+  const outbox=Object.fromEntries(['session','chat','cwd','text'].map(k=>[k,vm.evaluate('WoWAIDB.outbox.'+k)]));
+  const fields=Object.entries(outbox).map(([k,v])=>`["${k}"]=${JSON.stringify(v)}`).join(',');
+  fs.writeFileSync(cfg.savedVariablesFile,`WoWAIDB={["outbox"]={["id"]=${id},["models"]=true,${fields}}}`);
+  const result=run('--once');
+  assert.equal(result.status,0,result.error?.message||result.stderr+result.stdout);
+  vm.run(fs.readFileSync(cfg.inboxFile,'utf8'));
+  login(vm);
+  assert.equal(vm.evaluate('WoWAIDB.outbox'),null);
+  return outbox;
+ }
+ click('Check updates');
+ deliver();
+ assert.equal(vm.num('#WoWAIDB.modelCatalogs.agy.items'),12);
+ vm.run('WoWAI.ShowChatSettings();WoWAI.RequestModels(nil,"",2,false,false);local _,_,v=WoWAI.ChatSettingsContext();PAGE=v');
+ assert.equal(vm.num('#PAGE.items'),2);
+
+ click('Check connection');
+ const job=deliver();
+ const request=JSON.parse(Buffer.from(job.text,'hex').toString('utf8'));
+ assert.equal(request.connection_check,true);
+ assert.match(request.build,/^[a-f0-9]{12}$/);
+ vm.run('local c,s,v,agents,agent,default,refreshing,err,report=WoWAI.ChatSettingsContext();REPORT=report');
+ assert.match(vm.evaluate('REPORT'),/Addon: verified[\s\S]*Goblin Eye: live read-only lookup verified[\s\S]*Reply delivery: verified/);
+ vm.run('WoWAIDB.chats[1].model="signed-out";WoWAI.ShowChatSettings()');
+ click('Check connection');
+ deliver();
+ vm.run('REPORT=select(9,WoWAI.ChatSettingsContext())');
+ assert.match(vm.evaluate('REPORT'),/sign-in rejected/);
+
+ // Exercise the real bridge dispatch without opening a desktop window in tests.
+ fs.writeFileSync(path.join(root,'agent-sign-in.js'), `exports.openSignIn=(agent,{cwd})=>{
+  if(agent!=='claude'||cwd!==${JSON.stringify(root)})throw Error('Incorrect sign-in target');
+  return Promise.resolve('Claude sign-in opened on your desktop.');
+ };`);
+ vm.run('WoWAI_Inbox.sign_in_agents={"claude"};WoWAI.SetAgent("claude")');
+ login(vm);vm.run('WoWAI.ShowChatSettings()');
+ click('Sign in');deliver();
+ vm.run('REPORT=select(9,WoWAI.ChatSettingsContext())');
+ assert.match(vm.evaluate('REPORT'), /Claude sign-in opened/);
+ assert.equal(fs.existsSync(path.join(root,'transcripts.json')),false);
 });
 
 test('a cached Kilo timeout continues checking inbound catalogs and recovers without strip requests',()=>{
@@ -195,6 +286,29 @@ test('a cached Kilo timeout continues checking inbound catalogs and recovers wit
  vm.run('STUB.onLoadAddOn=function(name)\n'+P.luaTable('WoWAI_SlotData',[],{catalogs:[{complete:true,agent:'kilo',status:'ready',items:[{id:'kilo/recovered',name:'Recovered',variants:[],efforts:[]}],catalog_total:1,fetched_at:1700001000}]})+'\nend;STUB.now=STUB.now+60;WoWAI.PollSettingsCatalogs()');
  assert.equal(vm.evaluate('WoWAIDB.modelCatalogs.kilo.status'),'ready');
  assert.equal(vm.evaluate('WoWAIDB.modelCatalogs.kilo.items[1].id'),'kilo/recovered');assert.equal(vm.num('WoWAIDB.lastSeq'),seq);
+});
+
+test('Sign in sends only the selected provider as a settings control',()=>{
+ const vm=newVM();
+ vm.run('WoWAI_Inbox.sign_in_agents={"claude"};WoWAI_Inbox.agent="claude"');
+ login(vm);connect(vm);
+ vm.run('WoWAI.SetAgent("claude");WoWAI.ShowChatSettings()');
+ const button='for _,f in ipairs(STUB.frames) do if f.text=="Sign in" then f.scripts.OnClick(f) end end';
+ vm.run(button);
+ const P=require('../bridge/protocol'),frame=decodeStrip(vm);
+ const job=P.jobsFromStrip(frame.id,frame.text).find(record=>record.models);
+ assert.deepEqual(JSON.parse(job.text),{agent:'claude',sign_in:true});
+ assert.equal(vm.evaluate('WoWAIDB.chats[1].pendingId'),null);
+ const response=P.luaTable('WoWAI_SlotData',[],{signInAgents:['claude'],connectionReports:[
+  {session:job.session,chat:job.chat,id:job.id,text:'Claude sign-in opened on your desktop.'},
+ ]});
+ vm.run('STUB.onLoadAddOn=function()\n'+response+'\nend;STUB.now=STUB.now+10;WoWAI.SyncModelCatalogs()');
+ vm.run('REPORT=select(9,WoWAI.ChatSettingsContext())');
+ assert.match(vm.evaluate('REPORT'),/sign-in opened/);
+ vm.run('WoWAI.SetAgent("hermes")');
+ const before=vm.num('WoWAIDB.lastSeq');
+ vm.run(button);
+ assert.equal(vm.num('WoWAIDB.lastSeq'),before);
 });
 
 test('settings options persist in the reload outbox, and controls never become AI prompts',()=>{

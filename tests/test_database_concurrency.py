@@ -1,12 +1,19 @@
 """Imports queue for the writer while dashboard/MCP readers stay available."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import sqlite3
 import threading
 import unittest
+from unittest.mock import Mock, patch
 
 from goblin_eye.repository import Database
+from goblin_eye.api.server import LocalHTTPServer, RequestHandler
+from goblin_eye.config import Settings
+from goblin_eye.ingestion.auctionator import AuctionatorWatcher
 from goblin_eye.ingestion.alts_forever import AltsForeverAdapter
 from goblin_eye.ingestion.base import AdapterCapability
 from goblin_eye.ingestion.static_watcher import StaticAddonWatcher
@@ -38,6 +45,78 @@ class DatabaseConcurrencyTests(unittest.TestCase):
             ready.set()
             if not release.wait(10):
                 raise TimeoutError('Test writer was not released')
+
+    def test_dashboard_and_watcher_recover_after_an_exclusive_lock(self):
+        self.db.migrate(ROOT / 'migrations')
+
+        class Handler(RequestHandler):
+            database = self.db
+            settings = Settings()
+
+            def log_message(self, *args):
+                pass
+
+        watcher = AuctionatorWatcher(self.db, lambda: [])
+        with LocalHTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever)
+            thread.start()
+
+            def request(path):
+                with closing(HTTPConnection(*server.server_address, timeout=10)) as client:
+                    client.request('GET', '/api/' + path)
+                    reply = client.getresponse()
+                    return reply.status, reply.getheader('Retry-After'), json.loads(reply.read())
+
+            try:
+                paths = ['sources', 'health', 'market-observations', 'dashboard']
+                with self.db.transaction() as writer:
+                    writer.execute('PRAGMA locking_mode=EXCLUSIVE')
+                    writer.execute('BEGIN EXCLUSIVE')
+                    with ThreadPoolExecutor(max_workers=len(paths)) as pool:
+                        for status, retry, body in pool.map(request, paths):
+                            self.assertEqual(status, 503)
+                            self.assertTrue(int(retry) > 0)
+                            self.assertIn('busy', body['error'])
+                    with self.assertRaises(sqlite3.OperationalError):
+                        watcher.scan_once()
+                self.assertEqual(watcher.scan_once(), [])
+                with self.db.write_transaction():
+                    status, _, overview = request('dashboard?include_next_data=1')
+                    self.assertEqual(status, 200)
+                    self.assertIn('nextData', overview)
+                    self.assertEqual(overview['sources']['sources'], request('sources')[2]['sources'])
+                    self.assertEqual(overview['observations'], request('market-observations?limit=250')[2])
+                    self.assertEqual(overview['summary']['record_counts'], request('health')[2]['record_counts'])
+                    self.assertNotIn('nextData', request('dashboard')[2])
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_simultaneous_dashboards_share_one_read(self):
+        reading, joined = threading.Event(), threading.Event()
+
+        class Pending(Future):
+            def result(self, timeout=None):
+                joined.set()
+                return super().result(timeout=5)
+
+        def load_sources():
+            reading.set()
+            self.assertTrue(joined.wait(5))
+            return {"sources": []}
+
+        service = Mock()
+        service.sources.side_effect = load_sources
+        with LocalHTTPServer(('127.0.0.1', 0), RequestHandler) as server, ThreadPoolExecutor(2) as pool:
+            with patch('goblin_eye.api.server.Future', Pending):
+                first = pool.submit(server.dashboard_overview, service)
+                self.assertTrue(reading.wait(5))
+                second = pool.submit(server.dashboard_overview, service)
+                self.assertEqual(first.result(timeout=6), second.result(timeout=6))
+            service.sources.assert_called_once()
+            service.summary.assert_called_once_with(source_health={"sources": []})
+            server.dashboard_overview(service)
+            self.assertEqual(service.sources.call_count, 2)
 
     def test_writers_share_a_gate_across_instances_without_blocking_readers(self):
         ready, release, attempted, finished = (threading.Event() for _ in range(4))

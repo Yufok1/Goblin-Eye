@@ -261,8 +261,19 @@ def verify_chat_installation(root: Path) -> dict:
         kilo = json.loads((package / "Goblin-Eye-Chat/kilo.json").read_text())
         if kilo["mcp"]["goblin-eye"]["command"] != [mcp["command"], *mcp["args"]]:
             fail("generated Kilo MCP connection differs")
+        agy = json.loads((package / "Goblin-Eye-Chat/.agents/mcp_config.json").read_text())
+        if agy["mcpServers"]["goblin-eye"] != mcp:
+            fail("generated Antigravity MCP connection differs")
 
     setup(root)
+    override = '\n[mcp_servers.fixture-disabled]\nurl = "http://127.0.0.1:8000/mcp"\nenabled = false\n'
+    toml = root / "Goblin-Eye-Chat/.codex/config.toml"
+    with toml.open("a", encoding="utf-8") as stream:
+        stream.write(override)
+    settings = root / "wow-ai/bridge/config.json"
+    previous = json.loads(settings.read_text())
+    previous["agents"]["codex"]["model"] = "preserve-fixture-model"
+    settings.write_text(json.dumps(previous), encoding="utf-8")
     inbox = client / "Interface/AddOns/WoWAI/Inbox.lua"
     inbox.write_text("-- existing private reply\nWoWAI_Inbox={replies={}}\n", encoding="utf-8")
     moved = root.with_name("Moved Goblin Eye With Spaces")
@@ -274,8 +285,14 @@ def verify_chat_installation(root: Path) -> dict:
     setup(moved)
     if "existing private reply" not in inbox.read_text():
         fail("rerunning setup erased the existing Inbox")
+    if override.strip() not in (moved / "Goblin-Eye-Chat/.codex/config.toml").read_text(encoding="utf-8"):
+        fail("rerunning setup erased an unrelated Codex MCP override")
+    updated = json.loads((moved / "wow-ai/bridge/config.json").read_text())
+    if updated["agents"]["codex"]["model"] != "preserve-fixture-model":
+        fail("rerunning setup erased the configured Codex model")
     return {"mock_client_installation": "passed", "generated_read_only_mcp": "passed",
-            "package_relocation": "passed", "existing_inbox_preserved": "passed"}
+            "package_relocation": "passed", "existing_inbox_preserved": "passed",
+            "existing_agent_settings_preserved": "passed"}
 
 
 def main() -> int:

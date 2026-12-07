@@ -19,6 +19,7 @@ from .professiondb import positive_id
 SOURCE_KEY = "questiedb-forever"
 SOURCE_URL = "https://github.com/Questie/QuestieDB"
 AREA_MAP_FILE = "support/Forever/Zones/areaIdToUiMapId.lua"
+FACTION_FILE = "support/Forever/FactionTemplates/factionTemplateClassic.lua"
 QUEST_FIELDS = ('name startedBy finishedBy requiredLevel questLevel requiredRaces requiredClasses '
     'objectivesText triggerEnd objectives sourceItemId preQuestGroup preQuestSingle childQuests '
     'inGroupWith exclusiveTo zoneOrSort requiredSkill requiredMinRep requiredMaxRep requiredSourceItems '
@@ -134,6 +135,14 @@ def parse_questiedb(root: Path) -> dict:
     metadata = _metadata(text)
     map_body = read_file(root / AREA_MAP_FILE, 2_000_000)
     area_maps = parse_area_maps(map_body)
+    faction_path = root / FACTION_FILE
+    faction_body = read_file(faction_path, 2_000_000) if faction_path.is_file() else b""
+    masks = {}
+    if faction_body:
+        literal = re.search(rb"QuestieDB\.factionTemplate\s*=\s*\{([^}]*)\}", faction_body)
+        if not literal or re.sub(rb"\s*\[\d+\]\s*=\s*\d+,?\s*", b"", literal[1]).strip():
+            raise ValueError("Unexpected Questie faction mask table")
+        masks = {int(k):int(v) for k,v in re.findall(rb"\[(\d+)\]\s*=\s*(\d+)", literal[1])}
     if metadata.get("Interface") != "16001" or metadata.get("X-Flavor") != "Forever" or metadata.get("X-Mode") != "baked":
         raise ValueError("Unreviewed QuestieDB flavor, interface or storage mode")
     schema = {"Npc": {"count": 15, "spawns": 7, "waypoints": 8},
@@ -180,6 +189,7 @@ def parse_questiedb(root: Path) -> dict:
             }
             if entity == "Npc":
                 attributes.update(min_level=row.get(4), max_level=row.get(5), rank=row.get(6),
+                                  enemy_group_mask=masks.get(row.get(12)),
                                   faction_id=row.get(12), friendly_to=_text(row.get(13)), sub_name=_text(row.get(14)),
                                   npc_flags=row.get(15))
             else:
@@ -225,7 +235,8 @@ def parse_questiedb(root: Path) -> dict:
         records.append(('quest', quest_id, fields.get('name'), json.dumps(attributes, ensure_ascii=False), f'QuestieDB_Forever.toc#X-Quest-{quest_id}'))
         counts['quest'] += 1
     return {"root": root, "body": body, "map_body": map_body, "version": metadata.get("Version"), "build_commit": metadata.get("X-BUILD-COMMIT"),
-            "build_time": metadata.get("X-BUILD-TIME"), "sha256": hashlib.sha256(b'questiedb-quest-schema-v3\0'+body+map_body).hexdigest(),
+            "build_time": metadata.get("X-BUILD-TIME"), "faction_body": faction_body,
+            "sha256": hashlib.sha256(b'questiedb-quest-schema-v4\0'+body+map_body+faction_body).hexdigest(),
             "records": tuple(records), "counts": counts}
 
 
@@ -258,7 +269,13 @@ class QuestieDbAdapter:
                 "sha256": hashlib.sha256(data["body"]).hexdigest(), "bytes": len(data["body"]), "counts": data["counts"],
                 "build_commit": data["build_commit"], "build_time": data["build_time"]},
                 AREA_MAP_FILE: {"sha256": hashlib.sha256(data['map_body']).hexdigest(), "bytes": len(data['map_body'])},
-                "parser_revision": 3}
+                "parser_revision": 4}
+            if data["faction_body"]:
+                digest = hashlib.sha256(data["faction_body"]).hexdigest()
+                manifest[FACTION_FILE] = {"sha256": digest}
+                connection.execute("""INSERT OR IGNORE INTO source_documents(source_id,url,retrieved_at,content_type,sha256,body)
+                    VALUES (?,?,?,'text/plain; charset=utf-8',?,?)""",
+                    (source_id, (data["root"]/FACTION_FILE).as_uri(), now, digest, data["faction_body"]))
             cursor = connection.execute("""INSERT INTO research_datasets(source_id,dataset_key,sha256,source_version,game_build,
                 content_phase,retrieved_at,confidence,evidence_kind,manifest_json,limitations_json)
                 VALUES (?,'world-spawns',?,?,?,'Forever',?,0.65,'extracted',?,?)""",

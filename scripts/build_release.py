@@ -25,11 +25,12 @@ ROOT_FILES = (
     "START-HERE.md", "config.example.json", "requirements.txt",
     "pyproject.toml", "package.json", "package-lock.json",
     "Setup-WoWAI.cmd", "Setup-WoWAI.js", "Start-Goblin-Eye-Chat.cmd",
+    "Goblin-Eye-Chat/AGENTS.md",
     "wow-ai/README.md", "wow-ai/VOICE.md", "wow-ai/LICENSE", "wow-ai/UPSTREAM.md", "wow-ai/.gitignore",
     "wow-ai/package.json", "wow-ai/package-lock.json", "wow-ai/build-addon.js", "wow-ai/setup.js",
 )
 ROOT_TREES = ("src", "migrations", "docs", "integrations", "python", "web/src", "web/public", "web/dist",
-              "wow-ai/bridge", "wow-ai/addon/WoWAI", "wow-ai/docs", "Goblin-Eye-Chat")
+              "wow-ai/bridge", "wow-ai/addon/WoWAI", "wow-ai/docs")
 VENDORED_ROOT = "python"
 # Matched anywhere in a relative path.
 EXCLUDED_PARTS = {
@@ -44,7 +45,8 @@ EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pyd", ".db", ".sqlite", ".sqlite3", ".log
 REQUIRED_FILES = (
     "runtime-storage.json", "Set-Goblin-Eye-Storage.ps1",
     "wow-ai/bridge/runtime-storage.js", "wow-ai/bridge/storage-permissions.py",
-    "wow-ai/bridge/launch-chat.js", "wow-ai/bridge/agent-profile.js",
+    "wow-ai/bridge/launch-chat.js", "wow-ai/bridge/agent-profile.js", "wow-ai/bridge/connection-check.js",
+    "wow-ai/bridge/agent-sign-in.js",
     "integrations/alts-forever/GoblinEyeExport.lua",
     "src/goblin_eye/__main__.py",
     "src/goblin_eye/ingestion/static_watcher.py",
@@ -71,7 +73,7 @@ PRIVATE_PATTERNS = (
 )
 # Agent-local configuration is matched by name, because .gitignore legitimately
 # mentions these paths in order to exclude them.
-FORBIDDEN_NAMES = {".mcp.json", ".mcp.jsonc", ".codex", ".claude", "config.json",
+FORBIDDEN_NAMES = {".mcp.json", ".mcp.jsonc", ".codex", ".claude", "config.json", "mcp_config.json",
                    "kilo.json", "state.json", "transcripts.json", "speech-settings.json",
                    "neural-voice.json", "bridge.lock"}
 # These existing, project-owned UI textures are binary, not source text.
@@ -108,6 +110,8 @@ def collect() -> dict[str, bytes]:
             raise SystemExit(f"Required release tree missing: {tree}")
         for path in sorted(base.rglob("*")):
             relative = path.relative_to(ROOT)
+            if relative.as_posix() in {"docs/HELLFIRE_FARM_HANDOFF.md", "docs/LOOT_BASELINE_ACCEPTANCE.md"}:
+                continue
             if not path.is_file() or EXCLUDED_PARTS.intersection(relative.parts):
                 continue
             if path.name in FORBIDDEN_NAMES or any(part in {"tmp", "research", "mapjobs", "backups", "voice-lab", "sig", "ack", "act", "ctl", "presence"} for part in relative.parts):

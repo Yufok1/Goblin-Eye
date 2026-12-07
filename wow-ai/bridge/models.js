@@ -34,18 +34,27 @@ function kiloModels(text){
 function parseModels(id,text){
  if(id==='kilo')return kiloModels(text);
  if(id==='agy')return text.split(/\r?\n/).map(line=>{const [value,name]=line.split('\t');return name?row({id:value,name}):null;}).filter(Boolean);
+ if(id==='grok'){
+  const listing=text.replace(/\x1b\[[0-9;]*m/g,'').split(/(?:^|\n)Available models:\s*\r?\n/i)[1];
+  if(!listing)return [];
+  return listing.split(/\r?\n/).map(line=>{
+   const match=line.match(/^\s*[-*]\s+(\S+)(?:\s+\(default\))?\s*$/);
+   return match?row({id:match[1]}):null;
+  }).filter(Boolean);
+ }
  return [];
 }
 function discover(id,cfg,{refresh=false,spawnFn=spawn,cwd=process.cwd(),timeout=id==='kilo'?60000:25000}={}){
  const cmd=A.resolveCommand(id,cfg);
  if(!cmd.found)return Promise.reject(Error(`${A.displayName(id)} is not installed.`));
- if(!['kilo','agy','codex','claude'].includes(id))return Promise.reject(Error('This CLI has no supported model-discovery interface. Use its configured model.'));
+ if(!['kilo','agy','codex','claude','grok'].includes(id))return Promise.reject(Error('This CLI has no supported model-discovery interface. Use its configured model.'));
  return new Promise((resolve,reject)=>{
-  const args=id==='kilo'?['models','--verbose',...(refresh?['--refresh']:[])]:id==='agy'?['models']:id==='codex'?['app-server']:['-p','--input-format','stream-json','--output-format','stream-json','--verbose'];
+  const args=id==='kilo'?['models','--verbose',...(refresh?['--refresh']:[])]:id==='agy'?['models']:id==='grok'?['--no-auto-update','models']:id==='codex'?['app-server']:['-p','--input-format','stream-json','--output-format','stream-json','--verbose'];
+  const textCatalog=['kilo','agy','grok'].includes(id);
   const env={...process.env};delete env.CLAUDECODE;
   const child=spawnFn(cmd.file,[...cmd.args,...args],{cwd,env,windowsHide:true,detached:process.platform!=='win32',stdio:['pipe','pipe','pipe']});
   let text='',buffer='',size=0,settled=false,rows=[],cursor=null,pages=0;
-  const timer=setTimeout(()=>done(Error('Model discovery timed out. The bridge will retry automatically.')),timeout);
+  const timer=setTimeout(()=>done(Error('Model discovery timed out.')),timeout);
   function done(err,result){if(settled)return;settled=true;clearTimeout(timer);A.killTree(child);err?reject(err):resolve(result);}
   function send(ev){child.stdin.write(JSON.stringify(ev)+'\n');}
   child.on('error',()=>done(Error('Could not start model discovery.')));
@@ -53,7 +62,7 @@ function discover(id,cfg,{refresh=false,spawnFn=spawn,cwd=process.cwd(),timeout=
   child.stderr.on('data',()=>{}); // Never put credentials, paths or raw diagnostics in the game.
   child.stdout.setEncoding('utf8');child.stdout.on('data',s=>{
    size+=Buffer.byteLength(s);if(size>8*1024*1024)return done(Error('Model catalog exceeds the discovery size limit.'));
-   if(id==='kilo'||id==='agy'){text+=s;return;}
+   if(textCatalog){text+=s;return;}
    buffer+=s;let n;
    while((n=buffer.indexOf('\n'))>=0){const line=buffer.slice(0,n);buffer=buffer.slice(n+1);let ev;try{ev=JSON.parse(line);}catch{continue;}
     if(id==='claude' && ev.type==='control_response' && ev.response?.request_id==='wow-models'){
@@ -68,7 +77,13 @@ function discover(id,cfg,{refresh=false,spawnFn=spawn,cwd=process.cwd(),timeout=
     }
    }
   });
-  child.on('close',code=>{if(settled)return;if(code!==0)return done(Error(`${A.displayName(id)} model discovery failed. Check its login in a terminal.`));const result=parseModels(id,text);result.length?done(null,result):done(Error('The CLI returned no usable models.'));});
+  child.on('close',code=>{
+   if(settled)return;
+   if(id==='grok' && /\byou are not authenticated\b/i.test(text))return done(Error('Grok is signed out in the WoWAI profile.'));
+   if(code!==0)return done(Error(`${A.displayName(id)} model discovery failed. Check its login in a terminal.`));
+   const result=parseModels(id,text);
+   result.length?done(null,result):done(Error('The CLI returned no usable models.'));
+  });
   if(id==='codex')send({id:1,method:'initialize',params:{clientInfo:{name:'wow_ai_models',version:'1.0'},capabilities:{experimentalApi:true}}});
   else if(id==='claude')send({type:'control_request',request_id:'wow-models',request:{subtype:'initialize'}});
   else child.stdin.end();
@@ -78,11 +93,13 @@ class ModelCatalog {
  constructor({config,defaultAgent,onChange=()=>{},loader=discover,now=Date.now,cwd}={}){Object.assign(this,{config,defaultAgent,onChange,loader,now,cwd});this.backgroundEnabled=backgroundDiscoveryEnabled(config);this.cache=new Map();this.pending=new Map();this.views=new Map();this.sequence=new Map();}
  async request(job){
   let req;try{req=JSON.parse(job.text||'{}');}catch{req={};}
+  req ||= {};
   const id=A.normalizeAgent(req.agent||job.agent||this.defaultAgent), chat=String(job.chat||''), seq=(this.sequence.get(chat)||0)+1;this.sequence.set(chat,seq);
   if(!id){this.views.set(chat,{chat,agent:'',status:'error',error:'Unknown agent.',items:[]});this.onChange();return;}
   const acfg=A.agentConfig(this.config,id), query=clean(req.query,100).trim().toLowerCase(), free=req.free===true;
   const base={chat,agent:id,request_id:job.id,query,free,default_model:clean(acfg.model,256),default_variant:clean(acfg.variant,80),default_effort:clean(acfg.effort,80),permission:clean(acfg.permissionMode||'default'),research_only:acfg.researchOnly===true,can_restrict:['kilo','codex','claude','agy'].includes(id),page_size:PAGE_SIZE};
   this.views.set(chat,{...base,status:'loading',items:[]});this.onChange();
+  let view;
   try{
    let entry=this.cache.get(id);
    if(!entry || req.refresh===true || this.now()-entry.time>=TTL){
@@ -90,11 +107,19 @@ class ModelCatalog {
     entry=await this.pending.get(id);
    }
    if(this.sequence.get(chat)!==seq)return;
-   const filtered=entry.items.filter(m=>(!free||m.free)&&(!query||(m.id+' '+m.name+' '+m.description).toLowerCase().includes(query))).sort((a,b)=>Number(b.free)-Number(a.free)||a.name.localeCompare(b.name));
-   const pages=Math.max(1,Math.ceil(filtered.length/PAGE_SIZE)),page=Math.min(pages,Math.max(1,Math.floor(Number(req.page)||1)));
-   const selected=entry.items.find(m=>m.id===req.selected);
-   this.views.set(chat,{...base,status:'ready',fetched_at:Math.floor(entry.time/1000),total:filtered.length,catalog_total:entry.items.length,page,pages,items:filtered.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE),selected});
-  }catch(e){if(this.sequence.get(chat)!==seq)return;this.views.set(chat,{...base,status:'error',error:clean(e.message),items:[]});}
+   view={...base,status:'ready',items:[]};
+   if(req.complete!==true){
+    const filtered=entry.items.filter(m=>(!free||m.free)&&(!query||(m.id+' '+m.name+' '+m.description).toLowerCase().includes(query))).sort((a,b)=>Number(b.free)-Number(a.free)||a.name.localeCompare(b.name));
+    const pages=Math.max(1,Math.ceil(filtered.length/PAGE_SIZE)),page=Math.min(pages,Math.max(1,Math.floor(Number(req.page)||1)));
+    const selected=entry.items.find(m=>m.id===req.selected);
+    Object.assign(view,{fetched_at:Math.floor(entry.time/1000),total:filtered.length,catalog_total:entry.items.length,page,pages,items:filtered.slice((page-1)*PAGE_SIZE,page*PAGE_SIZE),selected});
+   }
+  }catch(e){if(this.sequence.get(chat)!==seq)return;view={...base,status:'error',error:clean(e.message),items:[]};}
+  if(req.complete===true){
+   const providerView='@catalog/'+id;
+   this.views.set(providerView,{...view,chat:providerView,request_id:0});
+  }
+  this.views.set(chat,view);
   this.onChange();
  }
  // Publish complete catalogs independently of chat/menu requests. Older addons

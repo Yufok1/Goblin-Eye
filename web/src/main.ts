@@ -340,17 +340,33 @@ $("#companion-status-filter").addEventListener("change", () => {companionOffset=
 $("#companion-prev").addEventListener("click", () => {companionOffset=Math.max(0,companionOffset-20);void renderCompanion();});
 $("#companion-next").addEventListener("click", () => {if(companionNextOffset!==null){companionOffset=companionNextOffset;void renderCompanion();}});
 
-async function start(): Promise<void> {
-  $("#evidence-grid").innerHTML = `<div class="loading-card"></div><div class="loading-card"></div>`;
+type DashboardOverview = { summary: Summary; sources: SourceHealth; observations: Observation[]; nextData?: NextData };
+let dashboardTimer: number | undefined;
+let refreshingDashboard = false;
+
+async function refreshDashboard(): Promise<void> {
+  if (refreshingDashboard || document.hidden) return;
+  refreshingDashboard = true;
   try {
-    const [summary, observations, sources, nextData] = await Promise.all([fetchJson<Summary>("/api/health"), fetchJson<Observation[]>("/api/market-observations?limit=250"), fetchJson<SourceHealth>("/api/sources"), fetchJson<NextData>("/api/next-data")]);
-    state.summary = summary; state.observations = observations; state.sources = sources; state.nextData = nextData;
+    const initial = !state.summary;
+    const {summary, observations, sources, nextData} = await fetchJson<DashboardOverview>(
+      initial ? "/api/dashboard?include_next_data=1" : "/api/dashboard");
+    state.summary = summary; state.observations = observations; state.sources = sources;
+    if (nextData) state.nextData = nextData;
     const observedMarket = "WoW Forever"; $("#market-name").textContent = String(observedMarket);
     const freshness = $<HTMLElement>("#freshness-pill"); freshness.innerHTML = `<i></i>${summary.freshness.newest_snapshot ? (summary.freshness.is_stale ? "Local price evidence stale" : "Recent local price evidence") : "Waiting for timed local prices"}`; freshness.classList.toggle("warning", summary.freshness.is_stale);
     const metrics = $("#hero-metrics").querySelectorAll(".metric-value"); metrics[0].textContent = String(Object.values(summary.record_counts).reduce((total, value) => total + value, 0)); metrics[1].textContent = String(summary.source_count);
-    setView(state.view); renderSources(); renderNextData();
+    if (initial) { setView(state.view); renderSources(); renderNextData(); }
+    else if (state.view === "sources") renderSources();
+    else if (state.view === "market") renderMarket();
     freshness.title = "Selected local market prices only. Source health separates local scans, public reference markets and character captures.";
-  } catch (error) { $("#evidence-grid").innerHTML = `<div class="empty">Could not load local evidence: ${esc(error)}</div>`; }
+  } catch (error) {
+    $("#freshness-pill").textContent = "Refresh delayed. Retrying automatically.";
+    if (!state.summary) $("#evidence-grid").innerHTML = `<div class="empty">Could not load local evidence: ${esc(error)}</div>`;
+  } finally {
+    refreshingDashboard = false;
+    if (!document.hidden) dashboardTimer = window.setTimeout(refreshDashboard, 60000);
+  }
 }
 
 document.querySelectorAll<HTMLElement>(".nav-item").forEach(element => element.addEventListener("click", () => setView(element.dataset.view ?? "market")));
@@ -430,18 +446,12 @@ async function loadHistory(offset = 0): Promise<void> {
   } catch(error) { if(request===historyRequest && state.view === "history") $("#history-output").textContent=`Could not load history: ${error}`; }
 }
 
-// Refresh the overview independently; don't reset an open item or research form.
-setInterval(async () => {
-  try {
-    const [summary,sources,observations] = await Promise.all([fetchJson<Summary>("/api/health"),fetchJson<SourceHealth>("/api/sources"),fetchJson<Observation[]>("/api/market-observations?limit=250")]);
-    state.summary=summary;state.sources=sources;state.observations=observations;
-    $("#freshness-pill").textContent=summary.freshness.is_stale ? "Local price evidence stale or unknown" : "Recent local price evidence";
-    $<HTMLElement>("#freshness-pill").title=`Overview refreshed ${new Date().toLocaleTimeString()}; freshness follows selected local prices. See Source health for separate evidence types.`;
-    if(state.view==='market') renderMarket();
-    if(state.view==='sources') renderSources();
-  } catch { $("#freshness-pill").textContent="Refresh failed; displayed records may be old"; }
-},60000);
-void start();
+$("#evidence-grid").innerHTML = `<div class="loading-card"></div><div class="loading-card"></div>`;
+document.addEventListener("visibilitychange", () => {
+  window.clearTimeout(dashboardTimer);
+  void refreshDashboard();
+});
+void refreshDashboard();
 
 let worldSearchRequest = 0;
 async function loadWorldSearch(offset = 0): Promise<void> {

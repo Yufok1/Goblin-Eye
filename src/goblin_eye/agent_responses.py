@@ -194,10 +194,12 @@ def prepare_response(name, value, detail='compact'):
                     attrs[key+'_sample']={k:v[:2] if key=='spawns_by_area' else [p[:2] for p in v[:1]] for k,v in list(raw.items())[:10]}
                     attrs[key+'_group_counts']={k:len(v) for k,v in raw.items()}
                     attrs['coordinate_details_omitted']=True
-        value['detail_help']='Coordinate samples are incomplete. Read the cached source document for full arrays; samples cannot establish spawn density.'
+        value['detail_help']='For NPCs, get_mob_profile pages coordinates and abilities and computes a same-area coordinate cluster. Static points do not establish simultaneous spawns.'
     value = with_money(value)
     if name in ('search_world_entities','search_acquisition_sources','get_item_acquisition','get_research_datasets','search_evidence','get_item_variants','get_character_quests','get_character_active_quests','get_character_inventory','get_character_equipment'):
         value = discovery_page(value, detail)
+    if name in ('get_mob_valuation', 'search_mob_valuations', 'search_killable_mob_values', 'search_items_by_stat', 'search_items_by_effect', 'list_item_stats'):
+        value = discovery_page(value, 'full')
     if name=='get_item_research' and detail=='full' and size(value)>MAX_RESPONSE_BYTES-1500:
         value=item_summary(value)
         value.update(requested_detail='full',response_limited=True,
@@ -212,7 +214,7 @@ def prepare_response(name, value, detail='compact'):
 def item_summary(value):
     if value is None: return None
     keys = ('item_id','name','quality','item_class','item_subclass','item_level','required_level',
-            'vendor_sell_copper','source_key','retrieved_at','game_build','confidence',
+            'vendor_sell_copper','vendor_price_evidence','catalog_source_hint','source_key','retrieved_at','game_build','confidence',
             'evidence_kind','raw_reference','identity_selection_policy','listing_markets','item_properties')
     result = {k:value[k] for k in keys if k in value}
     result=deepcopy(result)

@@ -218,7 +218,7 @@ const MAP_HINT = [
 
 // How the agent hands the player a ready-made macro (see "Macros" below).
 const MACRO_HINT = [
-  'When the player asks for a macro, write each one as a fenced block whose language tag is wowmacro followed by the macro name (at most 16 characters), and the macro text inside, one command per line, at most 255 characters in total. Start it with #showtooltip when it casts something. After the name you may add icon=<icon fileID or file name, e.g. Ability_Warrior_Charge> and scope=character for a per-character macro (the default is an account macro). Example:',
+  'When the player asks for a macro, including a revision or resend, write each one as a fenced block whose language tag is wowmacro followed by the macro name (at most 16 characters), and the macro text inside, one command per line, at most 255 UTF-8 bytes in total. The readable Macro "Name" heading in chat history is display text. Use the fence to offer a button. Start it with #showtooltip when it casts something. After the name you may add icon=<icon fileID or file name, e.g. Ability_Warrior_Charge> and scope=character for a per-character macro (the default is an account macro). Example:',
   '```wowmacro Charge',
   '#showtooltip',
   '/cast [combat] Intercept; Charge',
@@ -228,6 +228,8 @@ const MACRO_HINT = [
 
 function systemPrompt(ctx, primer) {
   const lines = [...REPLY_FORMAT, '', require('./continuity').RULES];
+  const ref = String(primer || '').trim();
+  if (ref) lines.push('', 'The bridge has already loaded this project guidance for the chat:', '', ref);
   const text = String(ctx || '').trim();
   if (text) {
     lines.push('',
@@ -237,14 +239,9 @@ function systemPrompt(ctx, primer) {
       '',
       'Use this when the request is about the game or the character (questions, macros, addon code, gear advice); ignore it when the task is unrelated. Items, spells or quests the player shift-clicked into a message appear as [Name] in the text, with their tooltip in a "Linked from the game" block at the end of the message.',
       '',
-      ...MAP_HINT,
-      '',
-      ...MACRO_HINT);
+      ...MAP_HINT);
   }
-  const ref = String(primer || '').trim(); // Saved-file research instructions do not require live context.
-  if (ref) {
-    lines.push('', 'Reference for writing addons and macros for this client. Follow it when the task is about WoW, and check anything it marks as uncertain against the Blizzard UI source it names:', '', ref);
-  }
+  lines.push('', ...MACRO_HINT);
   return lines.join('\n');
 }
 
@@ -336,7 +333,9 @@ function luaTable(globalName, records, opts = {}) {
     `\tcwd = ${luaStr(opts.cwd || '')},`,
     `\tagent = ${luaStr(opts.agent || '')},`,
     `\tagents = { ${agents.map(luaStr).join(', ')} },`,
+    ...(Array.isArray(opts.signInAgents) ? [`\tsign_in_agents = { ${opts.signInAgents.map(luaStr).join(', ')} },`] : []),
     ...(opts.catalogs ? [`\tmodel_catalogs = ${luaCatalogs(opts.catalogs)},`] : []),
+    ...(opts.connectionReports?.length ? [`\tconnection_reports = { ${opts.connectionReports.map(r => `{ session = ${luaStr(r.session)}, chat = ${luaStr(r.chat)}, id = ${Number(r.id)||0}, text = ${luaStr(r.text)} }`).join(', ')} },`] : []),
     ...(opts.controlAcks?.length ? [`\tcontrol_acks = { ${opts.controlAcks.map(a=>`{ session = ${luaStr(a.session)}, id = ${Number(a.id)||0} }`).join(', ')} },`] : []),
     ...(opts.speech ? [`\tspeech = { enabled = ${opts.speech.enabled === true}, available = ${opts.speech.available === true}, neural_available = ${opts.speech.neuralAvailable === true}, busy = ${opts.speech.busy === true}, warming = ${opts.speech.warming === true}, ready = ${opts.speech.ready === true}, engine = ${luaStr(opts.speech.engine)}, profile = ${luaStr(opts.speech.profile)}, phase = ${luaStr(opts.speech.phase)}, elapsed = ${Number(opts.speech.elapsed)||0}, mode = ${luaStr(opts.speech.mode)}, volume = ${Number(opts.speech.volume)||0}, rate = ${Number(opts.speech.rate)||0}, voice = ${luaStr(opts.speech.voice)}, error = ${luaStr(opts.speech.error)} },`] : []),
     ...(opts.speechAcks?.length ? [`\tspeech_acks = { ${opts.speechAcks.map(a=>`{ session = ${luaStr(a.session)}, id = ${Number(a.id)||0} }`).join(', ')} },`] : []),
@@ -362,18 +361,26 @@ function luaTable(globalName, records, opts = {}) {
     if (Array.isArray(r.denied) && r.denied.length) {
       lines.push(`\t\t\tdenied = { ${r.denied.map(luaStr).join(', ')} },`);
     }
-    if (Array.isArray(r.macros) && r.macros.length) lines.push(luaMacros(r.macros));
+    if (Array.isArray(r.macros) && r.macros.length) lines.push(`\t\t\tmacros = ${luaMacros(r.macros)},`);
     lines.push('\t\t},');
   }
   lines.push('\t},');
   if (opts.map) lines.push(luaMap(opts.map));
+  if (opts.macroHistory?.length) {
+    lines.push('\tmacro_history = {');
+    for (const m of opts.macroHistory) {
+      lines.push(`\t\t{ chat = ${luaStr(m.chat)}, speech_key = ${luaStr(m.speech_key)}, macros = ${luaMacros(m.macros)} },`);
+    }
+    lines.push('\t},');
+  }
   const restore = opts.restore;
   if (restore) {
     lines.push('\trestore = {', `\t\ttoken = ${luaStr(restore.token)},`, '\t\tchats = {');
     for (const c of restore.chats) {
       lines.push('\t\t\t{', `\t\t\t\tid = ${luaStr(c.id)},`, `\t\t\t\tname = ${luaStr(c.name)},`, `\t\t\t\tcwd = ${luaStr(c.cwd)},`, `\t\t\t\tagent = ${luaStr(c.agent)},`, `\t\t\t\tmodel = ${luaStr(c.options?.model)},`, `\t\t\t\tvariant = ${luaStr(c.options?.variant)},`, `\t\t\t\teffort = ${luaStr(c.options?.effort)},`, `\t\t\t\trestrict = ${c.options?.restrict===true},`, '\t\t\t\tmessages = {');
       for (const m of c.messages) {
-        lines.push(`\t\t\t\t\t{ role = ${luaStr(m.role)}, id = ${Number(m.id) || 0}, t = ${Number(m.t) || 0}, agent = ${luaStr(m.agent || '')}, text = ${luaStr(m.text)}, speech_key = ${luaStr(m.speech_key || '')}, research = ${luaResearch(m.research)}, resources = ${luaResources(m.resources)} },`);
+        const offer = m.role === 'assistant' && Array.isArray(m.macros) && m.macros.length ? ` macros = ${luaMacros(m.macros)},` : '';
+        lines.push(`\t\t\t\t\t{ role = ${luaStr(m.role)}, id = ${Number(m.id) || 0}, t = ${Number(m.t) || 0}, agent = ${luaStr(m.agent || '')}, text = ${luaStr(m.text)}, speech_key = ${luaStr(m.speech_key || '')}, research = ${luaResearch(m.research)}, resources = ${luaResources(m.resources)},${offer} },`);
       }
       lines.push('\t\t\t\t},', '\t\t\t},');
     }
@@ -579,8 +586,22 @@ function stripMacroBlocks(text) {
   return String(text ?? '').replace(MACRO_RE, '').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+// A reload may retain the chat text while its copy of the offer is missing.
+// The reply key survives restores and, unlike a request number, is never reused.
+function recentMacroOffers(chats) {
+  const offers = [];
+  for (const c of Object.values(chats)) {
+    for (const m of c.messages || []) {
+      if (m.role === 'assistant' && m.speech_key && m.macros?.length) {
+        offers.push({chat: c.id, speech_key: m.speech_key, macros: m.macros, t: m.t});
+      }
+    }
+  }
+  return offers.sort((a, b) => b.t - a.t).slice(0, 40);
+}
+
 function luaMacros(macros) {
-  return `\t\t\tmacros = { ${macros.map(m => `{ name = ${luaStr(m.name)}, body = ${luaStr(m.body)}, icon = ${m.icon == null ? 'nil' : typeof m.icon === 'number' ? m.icon : luaStr(m.icon)}, char = ${m.char ? 'true' : 'false'}, risky = ${m.risky ? 'true' : 'false'} }`).join(', ')} },`;
+  return `{ ${macros.map(m => `{ name = ${luaStr(m.name)}, body = ${luaStr(m.body)}, icon = ${m.icon == null ? 'nil' : typeof m.icon === 'number' ? m.icon : luaStr(m.icon)}, char = ${m.char ? 'true' : 'false'}, risky = ${m.risky ? 'true' : 'false'} }`).join(', ')} }`;
 }
 
 module.exports = {
@@ -591,5 +612,5 @@ module.exports = {
   ruleFor, describeToolUse,
   luaStr, luaTable, SILENT_WAV,
   MAP_LIMITS, validateMapCommand, newMap, applyMapCommands, extractMapBlocks, parseMapFile, luaMap,
-  MACRO_LIMITS, extractMacros, stripMacroBlocks, luaMacros,
+  MACRO_LIMITS, extractMacros, stripMacroBlocks, luaMacros, recentMacroOffers,
 };

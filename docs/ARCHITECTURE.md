@@ -39,7 +39,7 @@ The local HTTP server binds to `127.0.0.1` by default:
 - `/api/market-observations`
 - `/api/evidence?q=...`
 - `/api/items/{id}`
-- `/api/farming`
+- `/api/mob-valuations` (also available at `/api/farming`) and `/api/mob-valuation`
 - `/api/sources`
 - `/api/next-data`
 - `/api/characters` and `/api/characters/{snapshot_id}`

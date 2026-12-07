@@ -21,6 +21,42 @@ test('current and older Codex MCP events retain inputs, result, status and timin
  const parser=A.codexParser();
  assert.ok(parser.feed(completed).progress.some(p=>p.includes('get_economic_summary')));
 });
+test('Antigravity MCP snapshots resolve one named call with decoded evidence and real timing', () => {
+ const journal = new R.Journal();
+ const step = {
+  step_index: 7, state: 'ACTIVE', step_type: 'tool', tool_name: 'call_mcp_tool',
+  tool_info: {name: 'call_mcp_tool', parameters: {
+   ServerName: 'goblin-eye', ToolName: 'get_mob_valuation', Arguments: {npc_id: 262397},
+  }},
+ };
+ const ev = {event: 'step_update', step_update: step};
+ assert.deepEqual(A.agyParser().feed(ev).progress, ['goblin-eye.get_mob_valuation']);
+ assert.ok(journal.feed(ev, 'agy'));
+ assert.ok(journal.feed(ev, 'agy'));
+ assert.ok(journal.feed({event: 'step_update', step_update: {
+  ...step, state: 'DONE', duration_seconds: 0.75,
+  output: JSON.stringify({npc_id: 262397, known_subtotal_copper: 625, access_token: 'SECRET'}),
+ }}, 'agy'));
+ assert.equal(journal.wire().total, 1);
+ const [call] = journal.full();
+ assert.equal(call.name, 'goblin-eye.get_mob_valuation');
+ assert.equal(call.status, 'completed');
+ assert.equal(call.elapsed, 750);
+ assert.match(call.result, /known_subtotal_copper/);
+ assert.ok(!JSON.stringify(call).includes('SECRET'));
+});
+test('Antigravity local reads show a filename, and incomplete MCP events stay generic', () => {
+ const parser = A.agyParser(), journal = new R.Journal();
+ const event = {event: 'step_update', step_update: {
+  step_index: 8, state: 'ACTIVE', step_type: 'tool', tool_name: 'read_file',
+  tool_info: {parameters: {FilePath: 'D:\\example\\private\\instructions.md'}},
+ }};
+ assert.deepEqual(parser.feed(event).progress, ['read instructions.md']);
+ assert.equal(journal.feed(event, 'agy'), false);
+ assert.deepEqual(parser.feed({event: 'step_update', step_update: {
+  ...event.step_update, tool_name: 'call_mcp_tool', tool_info: {},
+ }}).progress, ['MCP request']);
+});
 test('custom calls join their output using call_id, without treating code as instructions', () => {
  const j=new R.Journal();
  j.feed({type:'custom_tool_call',call_id:'a',name:'exec',input:'await tools.mcp__goblin_eye__get_source_health({})'},'codex');

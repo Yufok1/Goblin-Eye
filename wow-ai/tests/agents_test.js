@@ -74,11 +74,20 @@ test('Antigravity arguments and captured stream parser', () => {
   assert.ok(accept.includes('--add-dir') && accept.includes('C:\\work'));
   assert.ok(accept.includes('--mode') && accept.includes('accept-edits') && accept.includes('--disable-slash-commands'));
   const readOnly = A.AGENTS.agy.args({ ...input, cfg: { permissionMode: 'default' } });
-  assert.ok(readOnly.includes('plan') && !readOnly.includes('--disable-slash-commands'));
+  const review = JSON.parse(readOnly[readOnly.indexOf('--settings')+1]);
+  assert.equal(review.agentMode, '');
+  assert.equal(review.toolPermission, 'request-review');
+  assert.ok(review.permissions.deny.includes('command(*)'));
+  assert.ok(review.permissions.deny.includes('write_file(*)'));
+  assert.ok(!readOnly.includes('--disable-slash-commands'));
+  const customSettings = A.AGENTS.agy.args({ ...input, cfg: { permissionMode: 'default',
+    extraArgs: ['--settings', 'personal.json'] } });
+  assert.deepEqual(customSettings.slice(-2), ['--settings', 'personal.json']);
   const bypass = A.AGENTS.agy.args({ ...input, cfg: { permissionMode: 'bypassPermissions' } });
   assert.ok(bypass.includes('--dangerously-skip-permissions'));
   const resume = A.AGENTS.agy.args({ ...input, resume: 'conv-1', systemShort: 'short' });
   assert.ok(resume.includes('--conversation') && resume.includes('conv-1'));
+  assert.equal(resume[0], `-p=${A.contextBlock(SYS)}PONG`);
   const events = fs.readFileSync(path.join(__dirname, 'fixtures/agents/agy-tools.jsonl'), 'utf8').trim().split(/\r?\n/).map(JSON.parse);
   const p = A.agyParser();
   let last;
@@ -104,10 +113,28 @@ test('AGY soft-denied tools override a SUCCESS acknowledgement without leaking d
   const r=p.finish({diagnostics:'private diagnostic data\nPrint mode: soft-denying tool confirmation "CallMcpTool" at step 2\n'});
   assert.equal(r.done.error,true);assert.match(r.done.text,/required approval/);assert.match(r.done.text,/Incomplete response/);
   assert.ok(!r.done.text.includes('private diagnostic data'));
-  const fileDenied=p.finish({diagnostics:'Print mode: soft-denying tool confirmation "ViewFile" at step 20'});
-  assert.match(fileDenied.done.text,/MCP tool grants do not grant file access/);
-  assert.match(fileDenied.done.text,/read-only access to the required documentation/);
+  for (const name of ['ViewFile', 'ReadFile']) {
+    const fileDenied=p.finish({diagnostics:`Print mode: soft-denying tool confirmation "${name}" at step 20`});
+    assert.match(fileDenied.done.text,/MCP tool grants do not grant file access/);
+    assert.match(fileDenied.done.text,/read-only access to that file/);
+  }
   assert.equal(A.agyParser().finish({diagnostics:'ordinary startup logs'}),null);
+});
+
+test('AGY receives the managed workspace tool directory without changing its prompt', () => {
+  const cwd=fs.mkdtempSync(path.join(require('os').tmpdir(),'agy-tool-directory-'));
+  const directory=path.join(cwd,'.agents');
+  fs.mkdirSync(directory);
+  const settings=path.join(directory,'mcp_config.json');
+  fs.writeFileSync(settings,JSON.stringify({mcpServers:{'fixture-server':{
+    command:'fixture-python',args:['-m','goblin_eye','--config','fixture.json','mcp'],
+  }}}));
+  const prompt='An unrelated user question';
+  const args=A.AGENTS.agy.args({cfg:{},cwd,prompt,system:'Project guidance'});
+  assert.ok(args[0].includes('Configured read-only MCP server: fixture-server'));
+  assert.ok(args[0].includes('search_mob_valuations'));
+  assert.ok(args[0].endsWith(prompt));
+  assert.ok(!args[0].includes('get_farming_research'));
 });
 
 test('Hermes command modes, image forwarding and plain text completion', () => {

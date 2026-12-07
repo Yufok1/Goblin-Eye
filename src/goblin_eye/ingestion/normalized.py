@@ -62,7 +62,7 @@ class NormalizedJsonAdapter:
         display_name="Normalized research JSON",
         status="ready",
         input_types=("JSON",),
-        supplies=("static research", "markets", "recipes", "vendors", "mobs", "loot", "spawns", "camps"),
+        supplies=("static research", "markets", "recipes", "vendors"),
         needs=(),
     )
 
@@ -142,43 +142,6 @@ class NormalizedJsonAdapter:
                   content_phase=excluded.content_phase, confidence=excluded.confidence,
                   evidence_kind=excluded.evidence_kind, raw_reference=excluded.raw_reference""",
                  lambda r, p: (r["id"], r["name"], r["zone"], r.get("faction"), r.get("x"), r.get("y"), *p)),
-                ("mobs", """INSERT INTO mobs(id, name, min_level, max_level, classification, faction_access,
-                  expected_coin_copper, skinning_item_id, skinning_probability, source_id, retrieved_at,
-                  game_build, content_phase, confidence, evidence_kind, raw_reference)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, min_level=excluded.min_level,
-                  max_level=excluded.max_level, classification=excluded.classification,
-                  faction_access=excluded.faction_access, expected_coin_copper=excluded.expected_coin_copper,
-                  skinning_item_id=excluded.skinning_item_id, skinning_probability=excluded.skinning_probability,
-                  source_id=excluded.source_id, retrieved_at=excluded.retrieved_at,
-                  game_build=excluded.game_build, content_phase=excluded.content_phase,
-                  confidence=excluded.confidence, evidence_kind=excluded.evidence_kind,
-                  raw_reference=excluded.raw_reference""",
-                 lambda r, p: (r["id"], r["name"], r["min_level"], r["max_level"],
-                               r.get("classification", "normal"), r.get("faction_access"),
-                               r.get("expected_coin_copper", 0), r.get("skinning_item_id"),
-                               r.get("skinning_probability"), *p)),
-                ("spawns", """INSERT INTO spawns(id, mob_id, zone, x, y, respawn_seconds, source_id,
-                  retrieved_at, game_build, content_phase, confidence, evidence_kind, raw_reference)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                  ON CONFLICT(id) DO UPDATE SET mob_id=excluded.mob_id, zone=excluded.zone,
-                  x=excluded.x, y=excluded.y, respawn_seconds=excluded.respawn_seconds,
-                  source_id=excluded.source_id, retrieved_at=excluded.retrieved_at,
-                  game_build=excluded.game_build, content_phase=excluded.content_phase,
-                  confidence=excluded.confidence, evidence_kind=excluded.evidence_kind,
-                  raw_reference=excluded.raw_reference""",
-                 lambda r, p: (r["id"], r["mob_id"], r["zone"], r["x"], r["y"], r.get("respawn_seconds"), *p)),
-                ("camps", """INSERT INTO camps(id, name, zone, centroid_x, centroid_y, travel_notes,
-                  source_id, retrieved_at, game_build, content_phase, confidence, evidence_kind, raw_reference)
-                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                  ON CONFLICT(id) DO UPDATE SET name=excluded.name, zone=excluded.zone,
-                  centroid_x=excluded.centroid_x, centroid_y=excluded.centroid_y,
-                  travel_notes=excluded.travel_notes, source_id=excluded.source_id,
-                  retrieved_at=excluded.retrieved_at, game_build=excluded.game_build,
-                  content_phase=excluded.content_phase, confidence=excluded.confidence,
-                  evidence_kind=excluded.evidence_kind, raw_reference=excluded.raw_reference""",
-                 lambda r, p: (r["id"], r["name"], r["zone"], r["centroid_x"], r["centroid_y"],
-                               r.get("travel_notes"), *p)),
             )
             for section, sql, values in entity_specs:
                 for row in data.get(section, []):
@@ -211,33 +174,6 @@ class NormalizedJsonAdapter:
                     limited_stock, restock_seconds) VALUES (?, ?, ?, ?, ?, ?)""",
                     (row["vendor_id"], row["item_id"], row["price_copper"], row.get("quantity", 1),
                      row.get("limited_stock"), row.get("restock_seconds")),
-                )
-                count += 1
-            for row in data.get("loot_entries", []):
-                parent = connection.execute("SELECT * FROM mobs WHERE id=?",(row['mob_id'],)).fetchone()
-                provenance = row.get('provenance', {'source_key':source_key,'retrieved_at':_utc_now(),'confidence':parent['confidence'],'evidence_kind':parent['evidence_kind'],'game_build':parent['game_build']})
-                p = _provenance_values(connection,provenance)
-                key = json.dumps([row[k] for k in ['mob_id', 'item_id']])
-                if not retain(connection,'loot_entries',key,p[0],p[1],p[4],row,p[2]):
-                    continue
-                connection.execute(
-                    """INSERT OR REPLACE INTO loot_entries(mob_id, item_id, drop_probability,
-                    min_quantity, max_quantity, source_id, retrieved_at, game_build, content_phase,
-                    confidence, evidence_kind, raw_reference) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (row["mob_id"], row["item_id"], row["drop_probability"], row.get("min_quantity", 1),
-                     row.get("max_quantity", 1), *p),
-                )
-                count += 1
-            for row in data.get("camp_spawns", []):
-                parent = connection.execute("SELECT * FROM camps WHERE id=?",(row['camp_id'],)).fetchone()
-                provenance = row.get('provenance', {'source_key':source_key,'retrieved_at':_utc_now(),'confidence':parent['confidence'],'evidence_kind':parent['evidence_kind'],'game_build':parent['game_build']})
-                p = _provenance_values(connection,provenance)
-                key = json.dumps([row[k] for k in ['camp_id', 'spawn_id']])
-                if not retain(connection,'camp_spawns',key,p[0],p[1],p[4],row,p[2]):
-                    continue
-                connection.execute(
-                    "INSERT OR REPLACE INTO camp_spawns(camp_id, spawn_id) VALUES (?, ?)",
-                    (row["camp_id"], row["spawn_id"]),
                 )
                 count += 1
 

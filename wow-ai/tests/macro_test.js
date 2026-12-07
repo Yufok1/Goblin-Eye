@@ -132,7 +132,7 @@ function deliver(vm, macrosLua) {
   vm.run(`
     local c = WoWAIDB.chats[1]
     c.pendingId = 5
-    WoWAI_Inbox = { replies = { { chat = c.id, id = 5, status = "done", text = "Here you go.", macros = ${macrosLua} } } }
+    WoWAI_Inbox = { replies = { { chat = c.id, id = 5, status = "done", text = "Here you go.", speech_key = "fixture-key", macros = ${macrosLua} } } }
     STUB.FireEvent("PLAYER_LOGIN")
     WoWAI.Toggle(true)
     WoWAI.Render()`);
@@ -162,12 +162,31 @@ function click(vm, n = 1) {
 }
 const accept = vm => vm.run('StaticPopupDialogs[STUB.popup.which].OnAccept(nil, STUB.popup.data); STUB.popup = nil');
 
+test('restored structured offers render with their original scope, icon and review behavior', () => {
+  const vm = newVM();
+  const {text, macros} = P.extractMacros('```wowmacro Shield scope=character icon=123\n/sit\n```\n```wowmacro Inspect\n/run print(1)\n```');
+  const messages = [
+    {role: 'assistant', id: 1, text, macros},
+    {role: 'assistant', id: 2, text},
+    {role: 'user', id: 3, text, macros},
+  ];
+  const token = vm.evaluate('WoWAIDB.session');
+  vm.run(P.luaTable('WoWAI_Inbox', [], {restore: {token, chats: [{id: 'prior', messages}]}}));
+  vm.run('STUB.FireEvent("PLAYER_LOGIN"); WoWAI.SwitchChat("prior"); WoWAI.Toggle(true); WoWAI.Render()');
+  assert.deepEqual(buttons(vm), ['Create macro: Shield (character)', 'Review script macro: Inspect']);
+  assert.equal(vm.evaluate('(GetNumMacros())'), '0');
+  assert.equal(vm.evaluate('WoWAIDB.chats[1].history[1].macros[1].icon'), '123');
+  click(vm);
+  assert.equal(vm.evaluate('select(3, GetMacroInfo(121))'), '/sit');
+});
+
 test('a reply with a macro shows a button that creates it and puts it on the cursor', () => {
   const vm = newVM();
   vm.run('CreateMacro("Aaa", 1, "/sit", false); CreateMacro("Zzz", 1, "/dance", false); STUB.calls = {}');
   deliver(vm, '{ { name = "Mmm", body = "#showtooltip\\n/cast Charge", char = false } }');
   assert.equal(vm.evaluate('#WoWAIDB.chats[1].history[#WoWAIDB.chats[1].history].macros'), '1');
   assert.deepEqual(buttons(vm), ['Create macro: Mmm']);
+  assert.match(vm.evaluate('table.concat(STUB.prints, "\\n")'), /\[open macro buttons\]/);
   click(vm);
   assert.equal(vm.evaluate('table.concat(STUB.calls, ",")'), 'create Mmm');
   // Sorted between Aaa and Zzz: the index CreateMacro returned is the one picked up.
@@ -178,6 +197,24 @@ test('a reply with a macro shows a button that creates it and puts it on the cur
   // Same body again: updates without asking.
   click(vm);
   assert.equal(vm.evaluate('STUB.popup'), null);
+});
+
+test('reloading repairs a retained reply by chat and reply key, even with a reused request id', () => {
+  const vm = newVM();
+  const chat = vm.evaluate('WoWAIDB.chats[1].id');
+  const macros = P.extractMacros('```wowmacro Sit scope=character\n/sit\n```').macros;
+  const source = {role: 'assistant', id: 5, t: 1, speech_key: 'original-reply', macros};
+  const offers = P.recentMacroOffers({[chat]: {id: chat, messages: [source]}});
+  vm.run(`local c = WoWAIDB.chats[1]
+    c.history = {{role="assistant", id=5, text="Old reply", speech_key="original-reply"},
+                 {role="assistant", id=5, text="New reply", speech_key="other-reply"}}`);
+  vm.run(P.luaTable('WoWAI_Inbox', [], {macroHistory: offers}));
+  vm.run('STUB.FireEvent("PLAYER_LOGIN"); WoWAI.Toggle(true); WoWAI.Render()');
+  assert.deepEqual(buttons(vm), ['Create macro: Sit (character)']);
+  assert.equal(vm.evaluate('WoWAIDB.chats[1].history[2].macros'), null);
+  vm.run('SlashCmdList.WOWAI("macro show"); STUB.RunTimers()');
+  assert.equal(vm.evaluate('WoWAIFrame:IsShown()'), 'true');
+  assert.equal(vm.evaluate('#STUB.calls'), '0');
 });
 
 test('replacing a different macro asks first, and undo brings the old one back', () => {

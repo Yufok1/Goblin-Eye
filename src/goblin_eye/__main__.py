@@ -24,6 +24,7 @@ from goblin_eye.ingestion.questiedb import QuestieDbAdapter
 from goblin_eye.ingestion.mapzeroth import MapzerothAdapter
 from goblin_eye.ingestion.ahledger_local import LocalAHLedgerAdapter
 from goblin_eye.ingestion.alts_forever import AltsForeverAdapter
+from goblin_eye.ingestion.loot_catalogs import DropTablesAdapter, EverlookCatalogAdapter
 from goblin_eye.repository import Database
 from goblin_eye.history import recover_history
 from goblin_eye.services import ResearchService, initialize_database, json_text, project_path
@@ -80,6 +81,12 @@ def parser() -> argparse.ArgumentParser:
     import_ahledger_scan.add_argument("path", type=Path)
     import_alts = commands.add_parser("import-alts-forever", help="Import inspected Alts Forever character and inventory observations")
     import_alts.add_argument("path", type=Path)
+    import_drops = commands.add_parser("import-drop-tables", help="Import the published Drop Tables shared.json export")
+    import_drops.add_argument("path", type=Path)
+    import_catalog = commands.add_parser("import-everlook-catalog", help="Import the published Forever NPC or item catalog")
+    import_catalog.add_argument("path", type=Path)
+    classic = commands.add_parser("import-classic-loot", help="Import the pinned CMaNGOS ClassicDB base archive")
+    classic.add_argument("path", type=Path)
     import_json = commands.add_parser("import-json", help="Import normalized research JSON")
     import_json.add_argument("path", type=Path)
     import_csv = commands.add_parser("import-csv", help="Import normalized auction snapshot CSV")
@@ -188,6 +195,13 @@ def main() -> None:
         print(configured(LocalAHLedgerAdapter()).import_file(database,args.path))
     elif args.command == "import-alts-forever":
         print(AltsForeverAdapter().import_file(database,args.path))
+    elif args.command == "import-drop-tables":
+        print(DropTablesAdapter().import_file(database, args.path))
+    elif args.command == "import-everlook-catalog":
+        print(EverlookCatalogAdapter().import_file(database, args.path))
+    elif args.command == "import-classic-loot":
+        from goblin_eye.ingestion.classic_loot import import_classic
+        print(json_text(import_classic(database, args.path)))
     elif args.command == "sync-ahledger":
         print(configured(AHLedgerPublicApiAdapter()).sync(database))
     elif args.command == "sync-official":

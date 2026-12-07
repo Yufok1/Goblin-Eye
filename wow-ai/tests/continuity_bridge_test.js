@@ -85,6 +85,20 @@ function reply(child,text='Evidence checked.',session='new-provider-session'){
   child.close(0);
 }
 
+test('macro offers survive the completed turn in both live delivery and the saved transcript', async t => {
+  const f = fixture(t);
+  f.run({text: 'Send me a character macro.'});
+  const child = f.children[0];
+  assert.match(child.input, /fenced block whose language tag is wowmacro/);
+  reply(child, '```wowmacro Sit scope=character icon=123\n/sit\n```\nTL;DR:\nReady.');
+  await flush();
+  const message = f.persisted.transcripts.chats.one.messages.at(-1);
+  const live = f.published.at(-1);
+  assert.deepEqual(message.macros, [{name: 'Sit', body: '/sit', char: true, icon: 123, risky: false}]);
+  assert.deepEqual(message.macros, live.macros);
+  assert.equal(message.text, live.text);
+});
+
 test('real bridge turn supplies saved context to every adapter on an already resumed session',async t=>{
   for(const agent of A.agentIds()){
     const f=fixture(t,{agent});f.run();

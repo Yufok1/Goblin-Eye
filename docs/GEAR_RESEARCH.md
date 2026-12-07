@@ -14,10 +14,10 @@ Forever interface and scanner contracts first. Original files are backed up
 under `data/addon-backups`. Setup errors appear in source health. No additional
 addon, external catalog, or model download is required.
 
-Reviewed Alts releases are 0.10.0, 0.13.0, 0.16.0, 1.0.1, 1.7.0, 1.8.0 and 1.9.1. The 1.8.0/1.9.1
-container wrapper preserves the retained variant-links argument. Setup also checks the
+Reviewed Alts releases are 0.10.0, 0.13.0, 0.16.0, 1.0.1, 1.7.0, 1.8.0, 1.9.1, 1.13.0, 1.13.1, 1.14.3, 1.15.0 and 1.16.0.
+The container wrapper forwards the variant-links argument in reviewed releases that use it. Setup also checks the
 saved schema, scanner signatures and both manifests before writing files;
-an unknown release or a partial update is rejected until reviewed.
+a new release with identical Lua, XML and manifest contents to the reviewed 1.16.0 package can reuse that review. The comparison ignores the manifest version and Goblin Eye’s own export entry. Changed code in a new release requires review.
 
 The changed manifest is discovered on the next normal WoW launch. Equipped
 and bag items are captured automatically during Alts' normal scans; hovering

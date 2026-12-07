@@ -11,8 +11,27 @@ from .discovery import discover_addon_paths
 # the extension preserves. Its dispatcher safely ignores unsupported events.
 # 1.8.0 retains DB v2 and adds a fourth ScanContainers argument for retained
 # variant links. The owned wrapper must forward it to preserve addon behavior.
-# 1.9.1 retains these schema, scanner, score and event-dispatch contracts.
-REVIEWED_ALTS_VERSIONS = frozenset(('0.10.0', '0.13.0', '0.16.0', '1.0.1', '1.7.0', '1.8.0', '1.9.1'))
+# Reviewed releases through 1.16.0 retain DB v2, the four-argument container
+# scanner, the gear changed flag and the score/event-dispatch contracts.
+LINKED_CONTAINER_VERSIONS = frozenset(('1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0'))
+REVIEWED_ALTS_VERSIONS = frozenset(('0.10.0', '0.13.0', '0.16.0', '1.0.1', '1.7.0')) | LINKED_CONTAINER_VERSIONS
+REVIEWED_LINKED_PACKAGE = '8c917744b8778668cf337c4584fa0dcb058d9bee49b511fbf8b650c5deef0358'  # 1.16.0
+
+
+def _package_digest(addon, tocs):
+    """Identify the reviewed Lua/XML package and manifest load order across version-only releases."""
+    digest = hashlib.sha256()
+    paths = [p for p in addon.rglob('*') if p.is_file() and p.suffix.lower() in ('.lua', '.xml')
+             and p != addon/'GoblinEyeExport.lua']
+    for path in sorted([*paths, *tocs], key=lambda p: p.relative_to(addon).as_posix()):
+        if path in tocs:
+            lines = (line for line in tocs[path].splitlines()
+                     if not line.startswith('## Version:') and line.strip() != 'GoblinEyeExport.lua')
+            body = '\n'.join(lines).rstrip().encode()
+        else:
+            body = path.read_bytes()
+        digest.update(path.relative_to(addon).as_posix().encode() + b'\0' + hashlib.sha256(body).digest())
+    return digest.hexdigest()
 
 
 def validate_item_export_contract(addon: Path):
@@ -29,7 +48,7 @@ def validate_item_export_contract(addon: Path):
         if not re.search(r'^## Interface:\s*16001\s*$',text,re.M):
             raise ValueError(f'Unreviewed Alts Forever interface in {toc.name}; export extension not installed')
         version = re.search(r'^## Version:\s*(\S+)\s*$',text,re.M)
-        if not version or version[1] not in REVIEWED_ALTS_VERSIONS:
+        if not version or not re.fullmatch(r'\d+\.\d+\.\d+', version[1]):
             found = version[1] if version else 'missing'
             raise ValueError(f'Unreviewed Alts Forever version {found} in {toc.name}; export extension not installed')
         versions.add(version[1])
@@ -37,9 +56,13 @@ def validate_item_export_contract(addon: Path):
         if not {'Core.lua', 'Gear.lua', 'Scanner.lua', 'Upgrades.lua'} <= loaded:
             raise ValueError(f'Alts Forever scanner files missing from {toc.name}; export extension not installed')
     if len(versions) != 1:
-        raise ValueError('Alts Forever manifest versions disagree; export extension not installed')
+        raise ValueError(f'Alts Forever manifest versions disagree ({", ".join(sorted(versions))}); export extension not installed')
+    version = versions.pop()
+    if version not in REVIEWED_ALTS_VERSIONS and _package_digest(addon, tocs) != REVIEWED_LINKED_PACKAGE:
+        raise ValueError(f'Unreviewed Alts Forever version {version} with changed addon code or manifest; export extension not installed')
     containers = (r'^function ns\.ScanContainers\(\s*bags\s*,\s*out\s*,\s*layout\s*,\s*links\s*\)'
-                  if versions <= {'1.8.0', '1.9.1'} else r'^function ns\.ScanContainers\(\s*bags\s*,\s*out\s*,\s*layout\s*\)')
+                  if version in LINKED_CONTAINER_VERSIONS or version not in REVIEWED_ALTS_VERSIONS
+                  else r'^function ns\.ScanContainers\(\s*bags\s*,\s*out\s*,\s*layout\s*\)')
     contracts = (
         ('Gear.lua', r'^function ns\.ScanGear\(\s*c\s*\)'),
         ('Scanner.lua', containers),

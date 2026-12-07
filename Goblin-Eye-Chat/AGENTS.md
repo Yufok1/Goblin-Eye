@@ -20,6 +20,10 @@ and disappearing listings do not establish sales or demand.
 
 Filter acquisition/world searches by requested level, zone, rank and method;
 follow pagination. Check gathering skill requirements before recommending herbs.
+For mob comparisons, scope candidates using the game catalogs and use published
+Forever loot evidence for valuations. Character context may inform relevant
+search filters. Show the coin and vendor estimates separately and label feed
+counts as public. Keep unknown values visible when scouting unencountered mobs.
 Static spawn references do not establish current availability or density. Do not
 invent competition, kill rates, travel time or gold per hour. Explain uncertainty.
 
@@ -42,4 +46,5 @@ For gear audits, read research_preflight before broad research. If audit_readine
 
 Research coverage: narrow broad searches before paging. Follow next_offset for each chosen scope; report unsearched pages and missing metadata explicitly. Never claim no candidates from a partial page. Return fewer verified targets rather than filling a requested count with unsupported upgrades. Quest level filters use quest difficulty, not acceptance level; verify required level and prerequisites separately. Baseline dungeon drops remain classic_baseline, not verified Forever loot. Historical character observations are limited to evidence known at snapshot import; static catalogs remain current enrichment.
 
-Documentation paths from this chat workspace: ../START-HERE.md and ../docs/OPERATING_GUIDE.md. Do not assume these files are inside the chat directory.
+Use the supplied guidance for game research. Project documentation is relevant
+when the request concerns setup or maintenance.

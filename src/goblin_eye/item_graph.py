@@ -15,6 +15,22 @@ RECIPE_SELECT = """SELECT r.*, d.source_version, d.game_build, d.content_phase,
     JOIN sources s ON s.id=d.source_id"""
 
 
+def local_ahledger_snapshot(connection, market_key, snapshot_id=None):
+    return connection.execute("""SELECT sn.*,m.market_key,m.name market_name,m.region,m.ruleset,m.faction,
+        m.is_verified,s.source_key FROM snapshots sn JOIN markets m ON m.id=sn.market_id
+        JOIN sources s ON s.id=sn.source_id WHERE m.market_key=? AND s.source_key='local-ahledger'
+        AND (? IS NULL OR sn.id=?) ORDER BY sn.captured_at DESC,sn.id DESC LIMIT 1""",
+        (market_key, snapshot_id, snapshot_id)).fetchone()
+
+
+def local_listing_totals(connection, snapshot_id, item_id):
+    return dict(connection.execute("""SELECT COUNT(*) listing_count,COALESCE(SUM(quantity),0) listed_units,
+        COALESCE(SUM(CASE WHEN buyout_copper>0 THEN quantity ELSE 0 END),0) buyout_units,
+        COALESCE(SUM(CASE WHEN buyout_copper=0 THEN 1 ELSE 0 END),0) bid_only_listings,
+        MIN(CASE WHEN buyout_copper>0 THEN 1.0*buyout_copper/quantity END) min_unit_buyout_copper
+        FROM auction_rows WHERE snapshot_id=? AND item_id=?""", (snapshot_id, item_id)).fetchone())
+
+
 class ItemGraph:
     def __init__(self, database: Database):
         self.database = database
@@ -202,19 +218,25 @@ class ItemGraph:
         if entity_type not in ("npc", "object", "quest", "item") or entity_id <= 0 or not 1 <= limit <= 500 or offset < 0:
             raise ValueError("Use npc/object/quest/item, positive entity ID, limit 1–500 and nonnegative offset")
         with self.database.transaction() as connection:
+            from .mob_profiles import combat
+            profile_fields = {"mob_profile":combat(connection,entity_id,ability_limit=3)} if entity_type=="npc" else {}
             facts = connection.execute("""SELECT w.*, d.source_version,d.retrieved_at,d.game_build,d.confidence,
                 d.evidence_kind,d.sha256 dataset_sha256,d.limitations_json,s.source_key,s.url source_url
-                FROM world_entity_facts w JOIN research_datasets d ON d.id=w.dataset_id JOIN sources s ON s.id=d.source_id
+                FROM forever_world_facts w JOIN research_datasets d ON d.id=w.dataset_id JOIN sources s ON s.id=d.source_id
                 WHERE d.active=1 AND w.entity_type=? AND w.entity_id=? ORDER BY s.trust_rank,d.retrieved_at DESC""",
                 (entity_type,entity_id)).fetchall()
             total = connection.execute("""SELECT COUNT(*) FROM acquisition_facts a JOIN research_datasets d ON d.id=a.dataset_id
-                WHERE d.active=1 AND a.entity_type=? AND a.entity_id=?""", (entity_type,entity_id)).fetchone()[0]
-            rows = connection.execute("""SELECT a.*, w.name item_name,d.source_version,d.retrieved_at,
+                WHERE d.active=1 AND a.entity_type=? AND a.entity_id=?
+                AND (a.entity_type!='npc' OR (a.evidence_basis='forever_community' AND a.method='forever_drop'))""", (entity_type,entity_id)).fetchone()[0]
+            rows = connection.execute("""SELECT a.*, COALESCE(w.name,
+                (SELECT name FROM selected_item_names n WHERE n.item_id=a.item_id)) item_name,d.source_version,d.retrieved_at,
                 d.game_build,d.confidence,s.source_key,s.url source_url,
                 CASE WHEN a.evidence_basis='classic_baseline' THEN 'historical' ELSE 'extracted' END evidence_kind
                 FROM acquisition_facts a JOIN research_datasets d ON d.id=a.dataset_id JOIN sources s ON s.id=d.source_id
                 LEFT JOIN world_entity_facts w ON w.dataset_id=a.dataset_id AND w.entity_type='item' AND w.entity_id=a.item_id
-                WHERE d.active=1 AND a.entity_type=? AND a.entity_id=? ORDER BY a.method,a.item_id,a.id LIMIT ? OFFSET ?""",
+                WHERE d.active=1 AND a.entity_type=? AND a.entity_id=?
+                AND (a.entity_type!='npc' OR (a.evidence_basis='forever_community' AND a.method='forever_drop'))
+                ORDER BY a.method,a.item_id,a.id LIMIT ? OFFSET ?""",
                 (entity_type,entity_id,limit,offset)).fetchall()
         from goblin_eye.research_queries import quality_sql
         items = [dict(row) for row in rows]
@@ -228,7 +250,7 @@ class ItemGraph:
             value["attributes"] = json.loads(value.pop("attributes_json"))
             value["limitations"] = json.loads(value.pop("limitations_json"))
             assertions.append(value)
-        return {"entity_type":entity_type,"entity_id":entity_id,"assertions":assertions,
+        return {**profile_fields,"entity_type":entity_type,"entity_id":entity_id,"assertions":assertions,
                 "items":items,"total":total,"limit":limit,"offset":offset,
                 "complete_loot_table":False,
                 "interpretation":"Reverse lookup of an item-source index. Missing drops, quantities and omitted associations prevent a complete per-kill valuation."}
@@ -246,19 +268,12 @@ class ItemGraph:
         if item_id <= 0 or not market_key or not 1 <= limit <= 500 or offset < 0:
             raise ValueError("Positive item ID, explicit market key, limit 1–500 and nonnegative offset required")
         with self.database.transaction() as connection:
-            snapshot = connection.execute("""SELECT sn.*,m.market_key,m.name market_name,m.region,m.ruleset,m.faction,
-                m.is_verified,s.source_key FROM snapshots sn JOIN markets m ON m.id=sn.market_id
-                JOIN sources s ON s.id=sn.source_id WHERE m.market_key=? AND s.source_key='local-ahledger' AND (? IS NULL OR sn.id=?)
-                ORDER BY sn.captured_at DESC,sn.id DESC LIMIT 1""",(market_key,snapshot_id,snapshot_id)).fetchone()
+            snapshot = local_ahledger_snapshot(connection, market_key, snapshot_id)
             if snapshot is None:
                 return {"item_id":item_id,"market_key":market_key,"snapshot":None,"data_available":False,
                         "listings":[],"total":0,"limit":limit,"offset":offset}
             params = (snapshot["id"],item_id)
-            totals = dict(connection.execute("""SELECT COUNT(*) listing_count,COALESCE(SUM(quantity),0) listed_units,
-                COALESCE(SUM(CASE WHEN buyout_copper>0 THEN quantity ELSE 0 END),0) buyout_units,
-                COALESCE(SUM(CASE WHEN buyout_copper=0 THEN 1 ELSE 0 END),0) bid_only_listings,
-                MIN(CASE WHEN buyout_copper>0 THEN 1.0*buyout_copper/quantity END) min_unit_buyout_copper
-                FROM auction_rows WHERE snapshot_id=? AND item_id=?""",params).fetchone())
+            totals = local_listing_totals(connection, *params)
             rows = connection.execute("""SELECT ordinal,item_id,quantity,buyout_copper,bid_copper,time_left_code,
                 CASE WHEN buyout_copper>0 THEN 1.0*buyout_copper/quantity END unit_buyout_copper
                 FROM auction_rows WHERE snapshot_id=? AND item_id=?

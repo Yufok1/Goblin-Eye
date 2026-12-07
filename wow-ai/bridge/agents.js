@@ -297,10 +297,13 @@ function agyParser() {
         if (step.step_type === 'tool' && step.state === 'ACTIVE') {
           const params = (step.tool_info && step.tool_info.parameters) || {};
           const name = step.tool_name || '';
-          const file = params.AbsolutePath || params.TargetFile || params.file_path || params.path || '';
+          const file = params.AbsolutePath || params.TargetFile || params.FilePath || params.Path ||
+            params.file_path || params.target_file || params.path || '';
           const base = file ? baseName(file) : '';
           const commands = {
-            view_file: `read ${base}`, write_to_file: `edit ${base}`, replace_file_content: `edit ${base}`,
+            view_file: base ? `read ${base}` : 'read file', read_file: base ? `read ${base}` : 'read file',
+            call_mcp_tool: Research.agyMcpName(step) || 'MCP request',
+            write_to_file: `edit ${base}`, replace_file_content: `edit ${base}`,
             multi_replace_file_content: `edit ${base}`, sed_file: `edit ${base}`,
             run_command: `$ ${params.CommandLine || ''}`, grep_search: `grep: ${params.Query || ''}`,
             list_dir: `ls ${base || params.DirectoryPath || ''}`, search_web: `search: ${params.query || params.Query || ''}`,
@@ -327,8 +330,8 @@ function agyParser() {
       const blocked = [...String(diagnostics).matchAll(/Print mode: soft-denying tool confirmation "([^"\r\n]{1,120})"/g)].map(m=>m[1]);
       if (!blocked.length) return null;
       const tools = [...new Set(blocked)].join(', ');
-      const guidance = blocked.includes('ViewFile')
-        ? 'Approve read-only access to the required documentation files in Antigravity, then send the request again. MCP tool grants do not grant file access.'
+      const guidance = blocked.some(tool => tool === 'ReadFile' || tool === 'ViewFile')
+        ? 'MCP tool grants do not grant file access. For game research, use the connected research tools. For a request that needs a specific file, approve read-only access to that file in Antigravity.'
         : 'Configure approval for the intended research tools in Antigravity, then send the request again.';
       const text = `Antigravity could not complete this request: ${tools} required approval, and non-interactive mode denied it. ${guidance}`;
       return { done: { error: true, text: text + ((finalText || response) ? '\n\nIncomplete response before the blocked tool:\n' + (finalText || response) : '') } };
@@ -457,6 +460,44 @@ function kiloParser() {
 // thread).
 function contextBlock(text) {
   return `[Context from the WoW AI bridge, not written by the user]\n${text}\n[End of context]\n\n`;
+}
+
+function agyToolDirectory(cwd) {
+  if (!cwd) return '';
+  try {
+    const file = path.join(cwd, '.agents', 'mcp_config.json');
+    const servers = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')).mcpServers || {};
+    const managed = Object.entries(servers).find(([name, entry]) => {
+      const args = entry?.args;
+      return /^[a-z0-9_-]+$/i.test(name) && Array.isArray(args) && args[0] === '-m' &&
+        args[1] === 'goblin_eye' && args.at(-1) === 'mcp';
+    });
+    if (!managed) return '';
+    const tools = [...require('./research-tools.json')].sort();
+    return `Configured read-only MCP server: ${managed[0]}. The bridge has supplied its tool directory below. ` +
+      'Use the native MCP interface for operations you choose from this directory. Local files and shell commands are unnecessary for discovering or invoking this server.\n' +
+      `Available tools: ${tools.join(', ')}.\n\n`;
+  } catch {
+    return '';
+  }
+}
+
+function agyResearchSettings() {
+  let permissions = {};
+  const storage = process.env.GOBLIN_EYE_STORAGE_ROOT;
+  if (storage) {
+    try {
+      const file = path.join(storage, 'home', '.gemini', 'antigravity-cli', 'settings.json');
+      const settings = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '').trim();
+      permissions = JSON.parse(settings || '{}').permissions || {};
+    } catch {}
+  }
+  const deny = Array.isArray(permissions.deny) ? permissions.deny : [];
+  return JSON.stringify({
+    agentMode: '',
+    toolPermission: 'request-review',
+    permissions: {...permissions, deny: [...new Set([...deny, 'command(*)', 'write_file(*)'])]},
+  });
 }
 
 const AGENTS = {
@@ -591,19 +632,25 @@ const AGENTS = {
     args({ cfg, resume, cwd, prompt, conversation, system, systemShort, timeoutMs }) {
       const text = String(prompt || '');
       const note = '\n[User prompt truncated to fit the agy command line.]';
-      const context = contextBlock(resume ? systemShort || '' : system || '').slice(0, 12000);
+      const context = contextBlock(agyToolDirectory(cwd) + (system || systemShort || '')).slice(0, 12000);
       const available = Math.max(0, 24000 - context.length - note.length);
       const bounded = conversation ? Continuity.attach(text, conversation, {maxBytes: available})
         : text.length > available ? text.slice(0, available) + note : text;
       const a = [`-p=${context}${bounded}`, '--output-format', 'stream-json', '--add-dir', cwd,
         '--print-timeout', `${Math.max(1, Math.ceil((timeoutMs || 1800000) / 1000))}s`];
       const mode = cfg.permissionMode || 'acceptEdits';
+      const extra = Array.isArray(cfg.extraArgs) ? cfg.extraArgs : [];
       if (mode === 'acceptEdits') a.push('--mode', 'accept-edits', '--disable-slash-commands');
-      else if (mode === 'default') a.push('--mode', 'plan');
+      else if (mode === 'default') {
+        // Agent planning mode can turn a lookup into a filesystem investigation.
+        // Review mode leaves the choice of read-only tools with the agent.
+        if (extra.some(value => /^--settings(?:=|$)/.test(value))) a.push('--mode', 'plan');
+        else a.push('--settings', agyResearchSettings());
+      }
       else a.push('--dangerously-skip-permissions', '--disable-slash-commands');
       if (resume) a.push('--conversation', resume);
       if (cfg.model) a.push('--model', cfg.model);
-      return a.concat(Array.isArray(cfg.extraArgs) ? cfg.extraArgs : []);
+      return a.concat(extra);
     },
     input: () => ({}), env: env => env, parser: agyParser,
   },
@@ -632,8 +679,17 @@ const AGENTS = {
 };
 
 const DEFAULT_AGENT = 'claude';
+const SIGN_IN_ARGS = {
+  claude: ['auth', 'login'],
+  codex: ['login'],
+  kilo: ['auth', 'login'],
+  grok: ['login'],
+  agy: [],
+};
 
 function agentIds() { return Object.keys(AGENTS); }
+function signInArgs(id) { return Object.hasOwn(SIGN_IN_ARGS, id) ? [...SIGN_IN_ARGS[id]] : null; }
+function signInAgents(platform = process.platform) { return platform === 'win32' ? Object.keys(SIGN_IN_ARGS) : []; }
 
 // The agent id a config value or strip flag names, or null when it is unknown.
 function normalizeAgent(id) {
@@ -781,7 +837,7 @@ function killTree(child, {platform=process.platform, spawnProcess=require('child
 }
 
 module.exports = {
-  AGENTS, DEFAULT_AGENT, agentIds, normalizeAgent, displayName, agentConfig,
+  AGENTS, DEFAULT_AGENT, agentIds, signInArgs, signInAgents, normalizeAgent, displayName, agentConfig,
   grokRules, snippet, contextBlock,
   claudeParser, codexParser, grokParser, agyParser, hermesParser, kiloParser, codexItemLine, grokCall, grokRefusal, shellInner,
   kiloToolLine, kiloDenial,

@@ -26,7 +26,7 @@ def export_contract_fixture(addon, version='0.10.0'):
              'Gear.lua': 'function ns.ScanGear(c) end',
              'Scanner.lua': 'function ns.ScanContainers(bags, out, layout) end',
              'Upgrades.lua': 'function ns.ItemScore(link, role) end'}
-    if version in ('1.8.0', '1.9.1'):
+    if version in ('1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0'):
         files['Scanner.lua'] = 'function ns.ScanContainers(bags, out, layout, links) end'
     for name, text in files.items():
         (addon/name).write_text(text)
@@ -62,6 +62,17 @@ class CoverageTests(unittest.TestCase):
         return AltsForeverAdapter().import_file(self.db,self.save)
 
     def snapshot_id(self): return CharacterStore(self.db).list()['characters'][0]['snapshot_id']
+
+    def test_equipped_average_retains_fractional_item_level(self):
+        self.char['ilvl'] = 38.75
+        self.import_save()
+        with self.db.transaction() as c:
+            value = c.execute("SELECT json_extract(payload_json,'$.character.ilvl') FROM character_snapshots").fetchone()[0]
+        self.assertEqual(value, 38.75)
+        for invalid in (False, -1.5, '38.75'):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'Invalid ilvl'):
+                self.char['ilvl'] = invalid
+                self.import_save()
 
     def test_exact_stats_paging_and_empty_slots_without_chat_bridge(self):
         self.import_save()
@@ -241,12 +252,19 @@ class CoverageTests(unittest.TestCase):
         self.assertIn('incomplete',page['dungeon_filter_scope'])
         with self.assertRaisesRegex(ValueError,'Ambiguous'): self.server._call('search_world_entities',{'dungeon':'Razorfen'})
         with self.db.transaction() as c:
-            ds=c.execute('SELECT id FROM research_datasets').fetchone()[0]
-            c.execute('UPDATE world_entity_facts SET attributes_json=? WHERE entity_id=100',
-                (json.dumps({'spawns_by_area':{'1':[[1,2]]*10000}}),))
+            source = c.execute("""INSERT INTO sources(source_key,name,source_type,trust_rank)
+                VALUES ('questiedb-forever','Questie fixture','test',4)""").lastrowid
+            ds = c.execute("""INSERT INTO research_datasets(source_id,dataset_key,sha256,source_version,
+                retrieved_at,confidence,evidence_kind,manifest_json,limitations_json)
+                VALUES (?,'coordinates','fixture','fixture','2026-10-07',0.5,'extracted','{}','[]')""",
+                (source,)).lastrowid
+            c.execute("""INSERT INTO world_entity_facts(dataset_id,entity_type,entity_id,name,attributes_json,raw_reference)
+                VALUES (?,'npc',100,'Old boss',?,'coordinate fixture')""",
+                (ds,json.dumps({'spawns_by_area':{'1':[[1,2]]*10000}})))
         entity=self.server._call('get_world_entity',{'entity_type':'npc','entity_id':100})
         self.assertLess(size(entity),32000)
-        self.assertEqual(len(entity['assertions'][0]['attributes']['spawns_by_area_sample']['1']),2)
+        coords = next(f for f in entity['assertions'] if f['source_key']=='questiedb-forever')
+        self.assertEqual(len(coords['attributes']['spawns_by_area_sample']['1']),2)
 
     def test_evidence_and_dataset_pages_do_not_skip_assertions(self):
         with self.db.transaction() as c:
@@ -302,7 +320,7 @@ class CoverageTests(unittest.TestCase):
         self.assertNotIn('GoblinEyeExport.lua',(addon/'AltsForever.toc').read_text())
 
     def test_reviewed_alts_releases_install_into_both_manifests(self):
-        for version in ('0.13.0', '0.16.0', '1.0.1', '1.7.0', '1.8.0', '1.9.1'):
+        for version in ('0.13.0', '0.16.0', '1.0.1', '1.7.0', '1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0'):
             with self.subTest(version=version):
                 addon=self.path/version; addon.mkdir()
                 manifest=export_contract_fixture(addon, version)
@@ -332,6 +350,28 @@ class CoverageTests(unittest.TestCase):
                 self.assertFalse((addon/'GoblinEyeExport.lua').exists())
                 self.assertFalse((self.path/'backups').exists())
 
+    def test_version_only_update_preserves_the_reviewed_package_contract(self):
+        from unittest.mock import patch
+        from goblin_eye.ingestion import item_export_setup as setup
+        addon = self.path/'AltsForever'
+        addon.mkdir()
+        original = export_contract_fixture(addon, '1.16.0')
+        toc = addon/'AltsForever.toc'
+        reviewed = setup._package_digest(addon, {toc:original})
+        newer = original.replace('1.16.0', '1.16.1')
+        toc.write_text(newer)
+        with patch.object(setup, 'REVIEWED_LINKED_PACKAGE', reviewed):
+            helper = ROOT/'integrations/alts-forever/GoblinEyeExport.lua'
+            self.assertTrue(install_item_export(addon, helper, self.path/'backups'))
+            self.assertFalse(install_item_export(addon, helper, self.path/'backups'))
+            toc.write_text(newer.replace('Core.lua\nGear.lua','Gear.lua\nCore.lua'))
+            with self.assertRaisesRegex(ValueError, 'Unreviewed'):
+                setup.validate_item_export_contract(addon)
+            toc.write_text(newer)
+            (addon/'Gear.lua').write_text('function ns.ScanGear(c) return true end')
+            with self.assertRaisesRegex(ValueError, 'Unreviewed'):
+                setup.validate_item_export_contract(addon)
+
     def test_current_release_rejects_changed_schema_signatures_and_mixed_manifests(self):
         cases = (('Core.lua', 'local DB_VERSION = 3\nfunction ns.On(event, fn) end'),
                  ('Gear.lua', 'function ns.ScanGear(c, mode) end'),
@@ -352,7 +392,7 @@ class CoverageTests(unittest.TestCase):
     def test_personal_reset_erases_new_observations(self):
         self.import_save()
         from goblin_eye.auction_policy import reset_personal_data
-        reset_personal_data(self.db)
+        reset_personal_data(self.db, auctionator_paths=(self.path/'Auctionator.lua',))
         with self.db.transaction() as c:
             for table in ('character_snapshots','item_instance_facts','character_quest_snapshots'):
                 self.assertEqual(c.execute('SELECT count(*) FROM '+table).fetchone()[0],0)

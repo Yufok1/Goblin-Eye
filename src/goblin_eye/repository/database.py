@@ -24,6 +24,15 @@ _WAL_VERIFIED: set[str] = set()
 _WAL_VERIFIED_LOCK = threading.Lock()
 
 
+def is_database_busy(error: BaseException) -> bool:
+    if not isinstance(error, sqlite3.OperationalError):
+        return False
+    code = getattr(error, 'sqlite_errorcode', None)
+    if code is None:  # Python 3.10 does not attach SQLite result codes.
+        return str(error).partition(':')[0] in ('database is locked', 'database table is locked', 'database schema is locked')
+    return (code & 0xff) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def _write_gate(path: Path):
     key = os.path.normcase(str(path.resolve()))
     with _GATES_LOCK:

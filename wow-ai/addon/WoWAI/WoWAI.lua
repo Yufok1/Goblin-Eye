@@ -20,6 +20,7 @@ local ADDON_NAME = ...
 local WoWAI = {}
 _G.WoWAI = WoWAI
 local Codec = WoWAI_Codec
+local ADDON_BUILD = "8e29fb1d20ee"
 
 local DEFAULT_CWD = "" -- empty = the bridge's configured defaultCwd
 local MAX_HISTORY = 200
@@ -42,7 +43,7 @@ local RS, US = "\30", "\31" -- record / unit separators in the strip payload
 local db
 local ui = {}
 -- Transport state for this UI session. outbound[id] = { chat, cwd, flags, text, sentAt, acked }
-local run = { outbound = {} }
+local run = { outbound = {}, modelRefreshes = {}, connectionReports = {} }
 
 -- Shared window backdrop. Declared up here because ShowCopy (rendering section)
 -- uses it too: a later `local` would be invisible there and resolve to a nil global.
@@ -449,6 +450,24 @@ local function PollActivity(chat)
 	return moved
 end
 
+-- Reply records work even when WoW caches the sound probes as unplayable.
+-- Ignore repeated/older snapshots: rereading a slot is not new agent activity.
+local function ApplyActivity(chat, activity)
+	if type(activity) ~= "table" or type(activity.at_ms) ~= "number" or activity.at_ms ~= activity.at_ms then return end
+	run.act = run.act or {}
+	local a = run.act[chat.id] or { next=1, count=0, startedAt=GetTime() }
+	if a.snapshotAt and activity.at_ms <= a.snapshotAt then return end
+	local function nonnegative(value)
+		return type(value) == "number" and value == value and value >= 0 and value < 1e15 and value or 0
+	end
+	local now = GetTime()
+	a.snapshotAt = activity.at_ms
+	a.bridgeEvents = math.floor(nonnegative(activity.events))
+	a.startedAt = now - nonnegative(activity.elapsed_ms) / 1000
+	if a.bridgeEvents > 0 then a.bridgeLast = now - nonnegative(activity.last_event_ago_ms) / 1000 else a.bridgeLast = nil end
+	run.act[chat.id] = a
+end
+
 -- Bridge presence. Evidence the bridge is alive comes from several places:
 -- presence beats, acks, slot data (which carries the bridge's clock), replies.
 local function NotedBridge(at)
@@ -636,14 +655,24 @@ local function ActivityLine(chat)
 	local now = GetTime()
 	local started = (a and a.startedAt) or run.sentAt or now
 	local s = "running " .. FmtDur(now - started)
-	if a and not a.unreliable then
-		s = s .. " - " .. a.count .. (a.count == 1 and " activity beat" or " activity beats")
-		if a.last then
-			local quiet = now - a.last
+	if a then
+		local last
+		if a.bridgeEvents ~= nil then
+			s = s .. " - " .. a.bridgeEvents .. (a.bridgeEvents == 1 and " activity update" or " activity updates")
+			last = a.bridgeLast
+		elseif a.progressAt then
+			s = s .. " - progress received"
+			last = a.progressAt
+		elseif not a.unreliable and a.count > 0 then
+			s = s .. " - " .. a.count .. (a.count == 1 and " liveness beat" or " liveness beats")
+			last = a.last
+		end
+		if last then
+			local quiet = now - last
 			s = s .. ", last " .. FmtDur(quiet) .. " ago"
-			if quiet > 120 then s = s .. " (quiet for a while - stuck? /wow-ai cancel)" end
+			if quiet > 120 then s = s .. " (waiting for another update)" end
 		elseif now - started > 60 then
-			s = s .. ", no activity seen yet"
+			s = s .. ", waiting for an agent update"
 		end
 	end
 	return s
@@ -695,6 +724,7 @@ local function ApplyReplies(replies)
 		if c and c.pendingId and r.id == c.pendingId then
 			matched = true
 			MarkAcked(r.id)
+			ApplyActivity(c, r.activity)
 			local denied = type(r.denied) == "table" and #r.denied > 0 and r.denied or nil
 			if r.status == "done" then
 				Finish(c, "assistant", r.text or "", denied, r.agent, r.summary, WoWAI.CleanMacros(r.macros), r.research or c.liveResearch, r.resources, r.speech_key)
@@ -704,6 +734,8 @@ local function ApplyReplies(replies)
 				c.resetNext = true
 				Finish(c, "system", r.text or "Stopped. Send a new message to continue.", nil, r.agent, nil, nil, r.research or c.liveResearch)
 			elseif r.status == "working" then
+				local a = run.act and run.act[c.id]
+				if a and r.text ~= c.progress and type(r.text) == "string" and r.text ~= "" then a.progressAt = GetTime() end
 				c.progress = r.text
 				if type(r.research) == "table" then c.liveResearch = r.research end
 			end
@@ -755,7 +787,8 @@ local function ImportRestore(r)
 				local role, agent = m.role, m.agent
 				if role == "claude" then role, agent = "assistant", agent or "claude" end -- an older bridge's transcript
 				if agent == "" then agent = nil end
-				table.insert(chat.history, { role = role, text = m.text, id = m.id, t = m.t, agent = agent, research = m.research, resources = m.resources, speech_key = m.speech_key })
+				local macros = role == "assistant" and WoWAI.CleanMacros(m.macros) or nil
+				table.insert(chat.history, { role = role, text = m.text, id = m.id, t = m.t, agent = agent, macros = macros, research = m.research, resources = m.resources, speech_key = m.speech_key })
 			end
 			-- Keep the chat we're currently using last so it stays where it was.
 			table.insert(db.chats, math.max(1, #db.chats), chat)
@@ -771,6 +804,20 @@ local function ImportRestore(r)
 		end
 		AddHistory(current, "system", "Restored " .. added .. " chat(s) from the bridge after the game reset the saved data.")
 		WoWAI.RenderChatList()
+	end
+end
+
+local function RestoreMacroOffers(offers)
+	for _, offer in ipairs(offers or {}) do
+		local c = FindChat(offer.chat)
+		if c and type(offer.speech_key) == "string" and offer.speech_key ~= "" then
+			for _, m in ipairs(c.history) do
+				if m.role == "assistant" and m.speech_key == offer.speech_key and not m.macros then
+					m.macros = WoWAI.CleanMacros(offer.macros)
+					break
+				end
+			end
+		end
 	end
 end
 
@@ -806,9 +853,11 @@ local function TryLoadSlot(why)
 	if type(data) == "table" then
 		if type(data.agent) == "string" and data.agent ~= "" then run.bridgeAgent = data.agent end
 		if type(data.agents) == "table" and #data.agents > 0 then run.bridgeAgents = data.agents end
+		if type(data.sign_in_agents) == "table" then run.signInAgents = data.sign_in_agents end
 	end
 	local matched = ApplyReplies(type(data) == "table" and data.replies or nil)
 	if type(data) == "table" and type(data.model_catalogs) == "table" then WoWAI.ReceiveModelCatalogs(data.model_catalogs) end
+	if type(data) == "table" and type(data.connection_reports) == "table" then WoWAI.ReceiveConnectionReports(data.connection_reports) end
 	if type(data) == "table" and type(data.speech) == "table" then run.speech = data.speech; if WoWAI.RefreshVoiceSettings then WoWAI.RefreshVoiceSettings() end end
 	if type(data) == "table" then
 		for _, a in ipairs(data.speech_acks or {}) do
@@ -818,6 +867,7 @@ local function TryLoadSlot(why)
 		ApplyControlAcks(data)
 	end
 	if type(data) == "table" and data.restore then ImportRestore(data.restore) end
+	if type(data) == "table" then RestoreMacroOffers(data.macro_history) end
 	if type(data) == "table" and data.map and WoWAIMap then WoWAIMap.Sync(data.map) end
 	if why == "signal" and not matched then
 		run.signalUnreliable = true
@@ -900,6 +950,9 @@ local function Tick()
 				-- The bridge is away; db.forget keeps it for the next hello.
 				run.outbound[id] = nil
 				changed = true
+			elseif rec.models then
+				run.outbound[id] = nil
+				changed = true
 			else
 				-- Give up on pixels for this message; the reload path still has it.
 				run.outbound[id] = nil
@@ -938,11 +991,14 @@ local function ProcessInbox()
 	if type(inbox.cwd) == "string" and inbox.cwd ~= "" then run.bridgeCwd = inbox.cwd end
 	if type(inbox.agent) == "string" and inbox.agent ~= "" then run.bridgeAgent = inbox.agent end
 	if type(inbox.agents) == "table" and #inbox.agents > 0 then run.bridgeAgents = inbox.agents end
+	if type(inbox.sign_in_agents) == "table" then run.signInAgents = inbox.sign_in_agents end
 	if type(inbox.speech) == "table" then run.speech = inbox.speech end
 	if type(inbox.model_catalogs) == "table" then WoWAI.ReceiveModelCatalogs(inbox.model_catalogs) end
+	if type(inbox.connection_reports) == "table" then WoWAI.ReceiveConnectionReports(inbox.connection_reports) end
 	ApplyControlAcks(inbox)
 	ApplyReplies(inbox.replies)
 	if inbox.restore then ImportRestore(inbox.restore) end
+	RestoreMacroOffers(inbox.macro_history)
 	if inbox.map and WoWAIMap then WoWAIMap.Sync(inbox.map) end
 end
 
@@ -1260,6 +1316,11 @@ end
 function WoWAI.SpeechInfo()
 	return run.speech or { enabled = false, mode = "summary", volume = 70, rate = 0, voice = "", error = "Connect to refresh voice status." }
 end
+local function ModelRefreshFor(chatId)
+ local outbox = db.outbox
+ if outbox and outbox.models and outbox.chat == chatId and outbox.started then return outbox end
+ return run.modelRefreshes[chatId]
+end
 function WoWAI.ReceiveModelCatalogs(catalogs)
  db.modelCatalogs = db.modelCatalogs or {}
  for _, v in ipairs(catalogs or {}) do
@@ -1268,6 +1329,23 @@ function WoWAI.ReceiveModelCatalogs(catalogs)
    local old = db.modelCatalogs[v.agent]
    if v.status == "ready" or not old or old.status ~= "ready" then db.modelCatalogs[v.agent] = v
    elseif v.status == "error" then old.error = v.error end
+  elseif v.chat and (v.status == "ready" or v.status == "error") then
+   local request = ModelRefreshFor(v.chat)
+   if request and not request.check and request.id == v.request_id then
+    run.modelRefreshes[v.chat] = nil
+    if db.outbox == request then db.outbox = nil end
+   end
+  end
+ end
+ if WoWAI.RefreshChatSettings then WoWAI.RefreshChatSettings() end
+end
+function WoWAI.ReceiveConnectionReports(reports)
+ for _, report in ipairs(reports) do
+  local request = report.session == db.session and ModelRefreshFor(report.chat)
+  if request and request.check and request.id == report.id and type(report.text) == "string" then
+   run.connectionReports[report.chat] = report.text
+   run.modelRefreshes[report.chat] = nil
+   if db.outbox == request then db.outbox = nil end
   end
  end
  if WoWAI.RefreshChatSettings then WoWAI.RefreshChatSettings() end
@@ -1297,14 +1375,77 @@ function WoWAI.ChatSettingsContext(id)
   view.total = #items; view.pages = math.max(1,math.ceil(#items/10)); view.page = math.min(view.pages,filter.page or 1)
   view.items = {}; for i=(view.page-1)*10+1,math.min(view.page*10,#items) do view.items[#view.items+1] = items[i] end
  end
- return c, db and db.settings, view, run.bridgeAgents or {}, agent, run.bridgeAgent
+ local request = c and ModelRefreshFor(c.id)
+ local refreshing = request and request.started and time() - request.started < 120
+ local timedOut = request and not refreshing and not request.error
+ local refreshError = request and (request.error or (timedOut and "Model refresh timed out. Check the bridge and try again."))
+ local checkReport = c and run.connectionReports[c.id]
+ if request and request.check then
+  checkReport = request.error
+  if refreshing then
+   if request.check == "sign-in" then
+    checkReport = "Opening sign-in on your desktop..."
+   else
+    checkReport = db.settings.mode == "reload" and "Checking connection. Reload the UI again to receive the report." or "Checking connection..."
+   end
+  elseif timedOut then
+   checkReport = select(5, WoWAI.BridgeState()) .. "\nNo diagnostic reply arrived. Check that the bridge is running the current version and that reply slots are available."
+  end
+  refreshError = nil
+ end
+ return c, db and db.settings, view, run.bridgeAgents or {}, agent, run.bridgeAgent, refreshing, refreshError, checkReport, request and request.check
+end
+local function SendSettingsRequest(c, payload, check)
+ local request = ModelRefreshFor(c.id)
+ if request and request.started and time() - request.started < 120 then return end
+ local reload = db.settings.mode == "reload"
+ if reload and (AnyPending() or InCombatLockdown()) then
+  local error = AnyPending() and "Wait for the pending reply before using reload transport." or "Try again after combat ends."
+  run.modelRefreshes[c.id] = {error=error,check=check}
+  return
+ end
+ local outbox = db.outbox
+ if reload and outbox and outbox.models and outbox.started and time() - outbox.started < 120 then
+  run.modelRefreshes[c.id] = {error="A settings request is pending. Reload the UI to receive its results.",check=check}
+  return
+ end
+ db.lastSeq = db.lastSeq + 1
+ local requestId = db.lastSeq
+ if check then run.connectionReports[c.id] = nil end
+ if reload then
+  db.outbox = {id=requestId,session=db.session,chat=c.id,cwd=ToHex(c.cwd or ""),text=ToHex(payload),models=true,started=time(),check=check}
+  SafeReload()
+ else
+  run.modelRefreshes[c.id] = {id=requestId,started=time(),check=check}
+  run.outbound[requestId] = {chat=c.id,cwd=c.cwd,flags="models",name=c.name,text=payload,sentAt=GetTime(),models=true}
+  run.modelsPollAt = GetTime() + 4
+  RefreshStrip()
+ end
 end
 function WoWAI.RequestModels(id, query, page, refresh, free)
  local c = id and FindChat(id) or ActiveChat(); if not c then return end
  run.modelFilters = run.modelFilters or {}
  run.modelFilters[c.id] = {query=tostring(query or ""):sub(1,100),page=math.max(1,math.floor(tonumber(page) or 1)),free=free==true}
- -- Reading an already-written inbound slot never emits a strip record.
- if refresh then WoWAI.SyncModelCatalogs() end
+ if refresh then SendSettingsRequest(c, '{"agent":' .. JSONString(ChatAgent(c)) .. ',"refresh":true,"complete":true}') end
+end
+function WoWAI.CheckProviderConnection(id)
+ local c = id and FindChat(id) or ActiveChat(); if not c then return end
+ local options = ChatOptions(c)
+ SendSettingsRequest(c, '{"agent":' .. JSONString(ChatAgent(c)) .. ',"connection_check":true,"build":' ..
+  JSONString(ADDON_BUILD) .. ',"options":' .. (options ~= "" and options or "{}") .. '}', "connection")
+end
+function WoWAI.CanSignIn(agent)
+ for _, id in ipairs(run.signInAgents or {}) do
+  if id == agent then return true end
+ end
+ return false
+end
+function WoWAI.RequestAgentSignIn(id)
+ local c = id and FindChat(id) or ActiveChat(); if not c then return end
+ local agent = ChatAgent(c)
+ if WoWAI.CanSignIn(agent) then
+  SendSettingsRequest(c, '{"agent":' .. JSONString(agent) .. ',"sign_in":true}', "sign-in")
+ end
 end
 function WoWAI.SyncModelCatalogs()
  if db.settings.mode ~= "pixel" then return end
@@ -1987,6 +2128,7 @@ function WoWAI.Render()
 		if not width or width < 80 then width = 400 end
 		ui.content:SetWidth(width)
 		local y, n = 0, 0
+		local macroScroll
 		local function Place(role, text, when, dim, denied, agent, macros, message)
 			n = n + 1
 			local b = GetBubble(n)
@@ -2033,6 +2175,9 @@ function WoWAI.Render()
 				b.allow:Hide()
 			end
 			-- One button per macro the agent handed over.
+			if macros and #macros > 0 and ui.macroTarget == message then
+				macroScroll = y + 6 + 12 + 4 + h + extra
+			end
 			local shownMacros = 0
 			for k, m in ipairs(macros or {}) do
 				local mb = b.macroBtns[k]
@@ -2102,7 +2247,10 @@ function WoWAI.Render()
 			if ui.scroll and generation == ui.renderGeneration then
 				local range = ui.scroll:GetVerticalScrollRange() or 0
 				local current = ui.scroll:GetVerticalScroll() or 0
-				if follow and math.abs(current - oldTop) <= 2 then
+				if macroScroll then
+					ui.scroll:SetVerticalScroll(math.min(macroScroll, range))
+					ui.macroTarget = nil
+				elseif follow and math.abs(current - oldTop) <= 2 then
 					ui.scroll:SetVerticalScroll(range)
 				elseif not follow and math.abs(current - oldTop) <= 2 then
 					ui.scroll:SetVerticalScroll(math.min(oldTop, range))
@@ -2223,7 +2371,25 @@ end
 local ECHO_DEFAULT = 4000 -- characters of a reply to print into the game chat ("/wow-ai echo <n>")
 
 local function ChatLinks(chat)
-	return "  |Hwowai:reply:" .. chat.id .. "|h|cff55ff55[reply]|r|h |Hwowai:open:" .. chat.id .. "|h|cff7ec8ff[open]|r|h"
+	local latest = chat.history[#chat.history]
+	local open = "|Hwowai:open:" .. chat.id .. "|h|cff7ec8ff[open]|r|h"
+	if latest and latest.macros and #latest.macros > 0 and latest.speech_key then
+		open = "|Hwowai:macros:" .. chat.id .. ":" .. latest.speech_key .. "|h|cff7ec8ff[open macro buttons]|r|h"
+	end
+	return "  |Hwowai:reply:" .. chat.id .. "|h|cff55ff55[reply]|r|h " .. open
+end
+
+local function ShowMacroButtons(chat, replyKey)
+	WoWAI.Toggle(true)
+	for i = #chat.history, 1, -1 do
+		local m = chat.history[i]
+		if m.role == "assistant" and m.macros and #m.macros > 0 and (not replyKey or m.speech_key == replyKey) then
+			ui.macroTarget = m
+			WoWAI.Render()
+			return
+		end
+	end
+	MacroSay("No matching macro offer in this chat's retained history.")
 end
 
 local SUMMARY_LINES = 3 -- lines of the agent's TL;DR block printed in "summary" mode
@@ -2390,6 +2556,12 @@ end
 hooksecurefunc("SetItemRef", function(link)
 	local action, chatId = tostring(link):match("^wowai:(%a+):(%w+)")
 	if not action or not db then return end
+	if action == "macros" then
+		local key = link:match("^wowai:macros:%w+:([%w%-]+)$")
+		local chat = FindChat(chatId)
+		if chat and key then WoWAI.SwitchChat(chatId); ShowMacroButtons(chat, key) end
+		return
+	end
 	if FindChat(chatId) then WoWAI.SwitchChat(chatId) end
 	WoWAI.Toggle(true)
 	if action == "reply" and ui.input then ui.input:SetFocus() end
@@ -3015,6 +3187,7 @@ local HELP = table.concat({
 	"/wow-ai stop                   cancel this chat's running/queued AI request (cancel is an alias)",
 	"/wow-ai copy                   open the last reply in a selectable box for Ctrl+C",
 	"/wow-ai macro undo             undo the last macro the agent's button created or changed",
+	"/wow-ai macro show             open the latest macro buttons in this chat",
 	"/wow-ai bind <key>             hotkey: checks for a reply while waiting, else toggles the window",
 	"/wow-ai auto                   automatic reload is disabled; use the Reload button or /wow-ai reload",
 	"/wow-ai signal on|off          the cheap sound-file readiness check (off if it spams errors)",
@@ -3056,7 +3229,7 @@ local COMMAND_ARGS = {
 	map = true, -- /wow-ai map ...: Map.lua (layers, navigator, herb/ore nodes)
 	voice = true, -- Audio controls stay local and never become model prompts.
 	settings = 0, models = 0,
-	macro = { undo = true }, -- /wow-ai macro undo; "/ai macro for my warrior" still goes to the agent
+	macro = { undo = true, show = true }, -- "/ai macro for my warrior" still goes to the agent
 }
 
 local function IsCommand(cmd, rest)
@@ -3177,6 +3350,8 @@ SlashCmdList["WOWAI"] = function(msg)
 		WoWAI.Toggle(false)
 	elseif cmd == "macro" and rest == "undo" then
 		WoWAI.UndoMacro()
+	elseif cmd == "macro" and rest:lower() == "show" then
+		ShowMacroButtons(c)
 	elseif cmd == "copy" then
 		for i = #c.history, 1, -1 do
 			if c.history[i].role == "assistant" then
@@ -3279,7 +3454,7 @@ ev:SetScript("OnEvent", function(self, event, arg1)
 	elseif event == "PLAYER_LOGIN" then
 		if not db then InitDB() end
 		BuildUI()
-		run = { outbound = {} }
+		run = { outbound = {}, modelRefreshes = {}, connectionReports = {} }
 		SelfTestSignals()
 		ProcessInbox()
 		if AnyPending() then
@@ -3712,11 +3887,11 @@ do
   end
   function AI.RefreshChatSettings()
    local f=window;if not f or not f:IsShown() then return end
-   local c,s,v,agents,agent=AI.ChatSettingsContext(f.chat)
+   local c,s,v,agents,agent,_,refreshing,refreshError,checkReport,checking=AI.ChatSettingsContext(f.chat)
    if not c then f:Hide();return end
    local loading=not v or v.status=="loading"
    local catalogError=v and v.error
-   if catalogError and catalogError:find("timed out",1,true) then catalogError="Last model refresh timed out. The bridge retries automatically." end
+   if catalogError=="" then catalogError=nil end
    f.title:SetText(Safe("Settings - " .. c.name))
    f.current:SetText(Safe("Next message: " .. agent .. " | " .. ((c.model or "")~="" and c.model or "configured default")))
    f.defaults:SetText(Safe("Configured model: " .. (v and v.default_model~="" and v.default_model or "agent default") .. " | permissions: " .. (v and v.permission or "waiting for bridge")))
@@ -3724,8 +3899,23 @@ do
     local id=agents[i];b:SetShown(id~=nil);b.agent=id;b:SetText(Safe(id or ""));b:SetEnabled(id~=agent)
    end
    f.freeButton:SetEnabled(agent=="kilo");f.freeButton:SetText(f.free and "Free only: ON" or "Free only: OFF")
-   f.status:SetText(Safe(loading and "Waiting for the bridge's background model catalog..." or (v and v.status=="ready" and (v.total .. " matches / " .. v.catalog_total .. " models. Cached " .. date("%H:%M:%S",v.fetched_at) .. "." .. (v.error~="" and v.error and " Refresh failed; using saved list." or "")) or (catalogError or "Start the bridge to receive model lists."))))
    local ready=v and v.status=="ready" and not loading
+   local status
+   if refreshing and not checking then
+    status=s.mode=="reload" and "Checking models. Reload the UI again to receive the results." or "Checking for model updates..."
+   elseif refreshError or catalogError then
+    status=(ready and "Saved list shown. " or "") .. (refreshError or catalogError)
+   elseif ready then
+    status=v.total .. " matches / " .. v.catalog_total .. " models. Cached " .. date("%H:%M:%S",v.fetched_at) .. "."
+   else
+    status="Check updates to fetch the selected agent's models."
+   end
+   f.refresh:SetEnabled(not refreshing)
+   f.check:SetEnabled(not refreshing)
+   f.signIn:SetEnabled(not refreshing and AI.CanSignIn(agent))
+   f.status:SetText(Safe(status))
+   f.help:SetShown(not checkReport)
+   f.checkReport:SetText(Safe(checkReport))
    for i,b in ipairs(f.rows) do
     local m=ready and v.items[i] or nil;b.model=m;b:SetShown(m~=nil)
     if m then
@@ -3754,7 +3944,7 @@ do
   function AI.ShowChatSettings(id)
    local c=AI.ChatSettingsContext(id);if not c then return end
    if not window then
-    local f=CreateFrame("Frame","WoWAIChatSettings",UIParent,"BackdropTemplate");f:SetSize(660,700);f:SetPoint("CENTER");f:SetFrameStrata("FULLSCREEN_DIALOG");f:SetClampedToScreen(true)
+    local f=CreateFrame("Frame","WoWAIChatSettings",UIParent,"BackdropTemplate");f:SetSize(660,723);f:SetPoint("CENTER");f:SetFrameStrata("FULLSCREEN_DIALOG");f:SetClampedToScreen(true)
     f:SetBackdrop(BG);f:SetBackdropColor(0.025,0.035,0.04,0.98);f:EnableMouse(true);f:SetMovable(true);f:RegisterForDrag("LeftButton")
     f:SetScript("OnDragStart",function(self)self:StartMoving()end);f:SetScript("OnDragStop",function(self)self:StopMovingOrSizing()end)
     tinsert(UISpecialFrames,"WoWAIChatSettings")
@@ -3768,7 +3958,7 @@ do
     f.search=CreateFrame("EditBox",nil,f,"InputBoxTemplate");f.search:SetSize(272,22);f.search:SetPoint("TOPLEFT",24,-120);f.search:SetAutoFocus(false);f.search:SetMaxLetters(100)
     f.search:SetScript("OnEnterPressed",function(self)self:ClearFocus();Request(1)end);f.search:SetScript("OnEscapePressed",function(self)self:ClearFocus()end)
     Button(f,"Search",305,120,72,function()f.search:ClearFocus();Request(1)end)
-    Button(f,"Check updates",382,120,108,function()f.catalogPollUntil=GetTime()+120;Request(1,true)end)
+    f.refresh=Button(f,"Check updates",382,120,108,function()f.catalogPollUntil=GetTime()+120;f.nextCatalogPoll=nil;Request(1,true)end)
     f.freeButton=Button(f,"Free only: OFF",496,120,147,function()f.free=not f.free;Request(1)end)
     f.status=Text(f,16,151,625)
     f.rows={}
@@ -3794,8 +3984,18 @@ do
     f.echo=Button(f,"",16,608,190,function()local _,s=AI.ChatSettingsContext(f.chat);local order={summary="full",full="off",off="summary"};s.echo=order[s.echo] or "summary";AI.RefreshChatSettings()end)
     Button(f,"A-",215,608,45,function()local _,s=AI.ChatSettingsContext(f.chat);s.fontSize=math.max(11,s.fontSize-1);AI.Render();AI.RefreshChatSettings()end)
     Button(f,"A+",266,608,45,function()local _,s=AI.ChatSettingsContext(f.chat);s.fontSize=math.min(22,s.fontSize+1);AI.Render();AI.RefreshChatSettings()end)
-    f.font=Text(f,320,614,140)
-    Text(f,16,643,625):SetText("Model and reasoning choices apply to this chat's next message. Changing them starts a fresh agent session; visible history stays. Research uses saved addon files. Echo, text size and voice settings apply across chats. Research mode only tightens configured permissions.")
+    f.font=Text(f,320,614,105)
+    f.signIn=Button(f,"Sign in",429,608,80,function()
+     f.catalogPollUntil=GetTime()+120;f.nextCatalogPoll=nil
+     AI.RequestAgentSignIn(f.chat);AI.RefreshChatSettings()
+    end)
+    f.check=Button(f,"Check connection",515,608,128,function()
+     f.catalogPollUntil=GetTime()+120;f.nextCatalogPoll=nil
+     AI.CheckProviderConnection(f.chat);AI.RefreshChatSettings()
+    end)
+    f.checkReport=Text(f,16,643,625)
+    f.help=Text(f,16,643,625)
+    f.help:SetText("Model and reasoning choices apply to this chat's next message. Changing them starts a fresh agent session; visible history stays. Research uses saved addon files. Echo, text size and voice settings apply across chats. Research mode only tightens configured permissions.")
     window=f
    end
    window.chat=c.id;window.selected=nil;window.free=false;window.search:SetText("");window:Show();Request(1)
@@ -3803,9 +4003,17 @@ do
    AI.SyncModelCatalogs()
   end
   function AI.PollSettingsCatalogs()
-   if not window or not window:IsShown() or GetTime() > (window.catalogPollUntil or 0) then return end
-   local _,_,v=AI.ChatSettingsContext(window.chat)
-   if not v or v.status=="loading" or (v.status=="error" and v.error and v.error:find("timed out",1,true)) then AI.SyncModelCatalogs() end
+   if not window or not window:IsShown() or not window.catalogPollUntil then return end
+   local now=GetTime()
+   if now>=window.catalogPollUntil then
+    window.catalogPollUntil=nil
+    AI.RefreshChatSettings()
+    return
+   end
+   if now<(window.nextCatalogPoll or 0) then return end
+   window.nextCatalogPoll=now+10
+   local _,_,v,_,_,_,refreshing=AI.ChatSettingsContext(window.chat)
+   if refreshing or not v or v.status=="loading" or (v.error and v.error:find("timed out",1,true)) then AI.SyncModelCatalogs() end
   end
 
 end

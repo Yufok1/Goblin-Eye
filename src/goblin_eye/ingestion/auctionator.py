@@ -13,6 +13,7 @@ import time
 from typing import Any, Callable, Iterable
 
 from goblin_eye.repository import Database
+from goblin_eye.repository.database import is_database_busy
 from goblin_eye.history import record_capture
 from goblin_eye.auction_policy import policy, local_market, market_profile, matches_profile, digest as entry_digest
 import json
@@ -390,6 +391,8 @@ class AuctionatorWatcher:
                 self._seen[path] = signature
                 self._failed.pop(path, None)
             except Exception as exc:
+                if is_database_busy(exc):
+                    raise
                 if signature is not None:
                     self._failed[path] = (signature, time.monotonic() + max(60, self.interval_seconds))
                 with self.database.write_transaction() as connection:

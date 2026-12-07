@@ -50,6 +50,15 @@ def expand(row):
     return value
 
 
+def world_level_sql(field):
+    # The field is a fixed min_level or max_level chosen by the caller.
+    fallback = "coalesce(json_extract(w.attributes_json,'$.level'),json_extract(w.attributes_json,'$.lv'))"
+    numeric = (f"CASE WHEN typeof({fallback}) IN ('integer','real') THEN {fallback} "
+               f"WHEN typeof({fallback})='text' AND {fallback}<>'' "
+               f"AND {fallback} NOT GLOB '*[^0-9]*' THEN CAST({fallback} AS INTEGER) END")
+    return f"coalesce(json_extract(w.attributes_json,'$.{field}'),{numeric})"
+
+
 def world_filters(query='', entity_type=None, min_level=None, max_level=None, ui_map_id=None, rank=None, zone=None,
                   area_id=None, dungeon=None, database=None, membership_alias='w'):
     text(query, 'query', empty=True)
@@ -99,9 +108,7 @@ def world_filters(query='', entity_type=None, min_level=None, max_level=None, ui
             if name in ('min_level', 'max_level'):
                 # Quest difficulty is not the minimum level required to accept it.
                 # Preserve missing/unknown values rather than casting text to zero.
-                fallback = "coalesce(json_extract(w.attributes_json,'$.level'),json_extract(w.attributes_json,'$.lv'))"
-                numeric = f"CASE WHEN typeof({fallback}) IN ('integer','real') THEN {fallback} WHEN typeof({fallback})='text' AND {fallback}<>'' AND {fallback} NOT GLOB '*[^0-9]*' THEN CAST({fallback} AS INTEGER) END"
-                expression = f"coalesce({expression},{numeric})"
+                expression = world_level_sql(name)
             where.append(f"{expression}{op}?"); args.append(value)
     if area_id is not None:
         integer(area_id, 'area_id', 1)
@@ -130,9 +137,10 @@ class ResearchQueries:
             if method not in METHODS: raise ValueError(f'method must be one of {METHODS}')
             where.append('''EXISTS(SELECT 1 FROM acquisition_facts a
                 JOIN research_datasets ad ON ad.id=a.dataset_id WHERE ad.active=1
-                AND a.entity_type=w.entity_type AND a.entity_id=w.entity_id AND a.method=?)''')
+                AND a.entity_type=w.entity_type AND a.entity_id=w.entity_id AND a.method=?
+                AND (a.entity_type!='npc' OR (a.evidence_basis='forever_community' AND a.method='forever_drop')))''')
             args.append(method)
-        base = WORLD_JOIN + ' WHERE ' + ' AND '.join(where)
+        base = WORLD_JOIN.replace('world_entity_facts','forever_world_facts') + ' WHERE ' + ' AND '.join(where)
         with self.database.transaction() as c:
             total = c.execute('SELECT count(*)' + base, args).fetchone()[0]
             rows = c.execute('SELECT w.*,' + PROVENANCE + base +
@@ -147,6 +155,8 @@ class ResearchQueries:
                     entity_id=None, entity_type=None, area_id=None,dungeon=None):
         integer(limit, 'limit', 1, 500); integer(offset, 'offset')
         where, args = world_filters(query, None, min_level, max_level, ui_map_id, rank, zone, area_id,dungeon,self.database,'a')
+        if entity_type=="npc" or (entity_id is not None and item_id is None):
+            where.append("(a.entity_type!='npc' OR (a.evidence_basis='forever_community' AND a.method='forever_drop'))")
         if entity_id is not None:
             integer(entity_id, 'entity_id', 1); where.append('a.entity_id=?'); args.append(entity_id)
         if entity_type is not None:
@@ -271,6 +281,7 @@ class ResearchQueries:
         if body is not None and result['source_key']=='local-ahledger':
             raw = json.loads(bytes(body))
             result['source_header'] = {k:raw.get(k) for k in ('realm','region','faction','addon','build','ts','full','count')}
+            result['source_header'].update({k: raw[k] for k in ('server', 'realmBy', 'ruleset') if k in raw})
         result['interpretation'] = 'Original cached scan header, not a public-market mapping. Literal unknown region remains unknown. full is an addon claim, not verified completeness. Read document_id for the retained source body.'
         return result
 

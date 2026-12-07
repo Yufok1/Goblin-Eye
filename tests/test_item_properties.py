@@ -34,6 +34,60 @@ class ItemPropertyTests(unittest.TestCase):
     def write(self,name,text):
         (self.addon/name).write_text(text,encoding='utf-8')
 
+    def test_stat_search_pages_distinct_items_and_preserves_stat_scope(self):
+        from goblin_eye.mcp_server import McpServer
+        from goblin_eye.item_instances import import_instances
+        gear = self.addon/'GearData.lua'
+        gear.write_text(gear.read_text().replace('spi=3,dps=29','crit=14').replace('sp=12,spi=9','scrit=7'))
+        self.adapter.import_file(self.db,self.addon)
+        with self.db.write_transaction() as c:
+            # Simulate an older import that retained the raw gear code only.
+            c.execute("""UPDATE item_property_facts SET attributes_json=json_remove(attributes_json,'$.stats.crit_rating')
+                         WHERE item_id=7001 AND variant='gear'""")
+            key='item:7001:0'
+            data=dict(itemId=7001, link='|H'+key+'|h[Fixture]|h', stats={'ITEM_MOD_CRIT_RATING_SHORT':9},
+                      capturedAt=1700000000, build='fixture', locale='enUS',metadata={'required_level':18})
+            import_instances(c, 'fixture', [(key,data)], '2023-11-14','fixture')
+            import_instances(c, 'fixture', [(key,dict(data, capturedAt=1700000010,
+                             stats={'ITEM_MOD_HIT_RATING_SHORT':4}))], '2023-11-14','fixture')
+        server=McpServer(ResearchService(self.db,Settings()))
+        def search(stat,**options):
+            return server._call('search_items_by_stat',dict(stat=stat,**options))
+        first=search('crit',limit=1)
+        self.assertEqual((first['total'], first['records'][0]['item_id'], first['next_offset']), (2,6903,1))
+        second=search('crit',limit=1,offset=1)
+        self.assertEqual(second['records'][0]['evidence'][0]['stats'], {'crit_rating':14})
+        self.assertIsNone(second['next_offset'])
+        self.assertEqual(search('spell crit',max_required_level=23)['total'],1)
+        self.assertEqual(search('spell_crit_rating',min_value=8)['total'],0)
+        self.assertEqual(search('crit',scope='observed')['total'],0)
+        self.assertEqual(search('spell hit')['total'],0)
+        self.assertEqual(search('hit')['records'][0]['evidence'][0]['item_string'],key)
+        self.assertEqual(search('shadow resistance')['total'],0)
+        self.assertEqual(search('shadow resistance',include_classic=True)['total'],1)
+
+    def test_discovery_and_search_use_native_fields_and_arbitrary_effect_text(self):
+        from goblin_eye.ingestion.loot_catalogs import EverlookCatalogAdapter
+        from goblin_eye.mcp_server import McpServer
+        path=self.path/'items.json'
+        path.write_text(json.dumps(dict(table='items',build='test',source='test fixture',data=[
+            dict(id=9001,name='Fixture boots',url='https://everlookdb.com/item/9001/boots',reqlevel=12,
+                 undocumented_speed_modifier=-3, armor=0,effect='Use: Increases movement speed for 10 seconds.'),
+            dict(id=9002,name='Fixture draught',url='https://everlookdb.com/item/9002/draught',
+                 use='Restores 100 mana over 5 seconds.')])) )
+        EverlookCatalogAdapter().import_file(self.db,path)
+        server=McpServer(ResearchService(self.db,Settings()))
+        keys=server._call('list_item_stats',{})['records']
+        key='everlook:undocumented_speed_modifier'
+        self.assertIn(key,[r['stat'] for r in keys])
+        row=server._call('search_items_by_stat',dict(stat=key,max_value=-1))['records'][0]
+        self.assertEqual(row['evidence'][0]['stats'],{key:-3})
+        self.assertEqual(server._call('search_items_by_stat',dict(stat='armor',min_value=0,max_value=0))['total'],1)
+        page=server._call('search_items_by_effect',dict(effect='mana restoration OR movement speed'))
+        self.assertEqual([r['item_id'] for r in page['records']], [9001,9002])
+        self.assertIn('Restores 100 mana',page['records'][1]['evidence'][0]['effect_lines'][0])
+        self.assertEqual(server._call('search_items_by_effect',dict(effect='movement speed',scope='observed'))['total'],0)
+
     def test_item_tool_keeps_properties_in_compact_response_and_separates_conflicts(self):
         self.adapter.import_file(self.db,self.addon)
         service=ResearchService(self.db,Settings())

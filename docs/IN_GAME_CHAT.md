@@ -91,13 +91,13 @@ bridge discovers catalogs at startup and every five minutes; failed discovery
 retries after 30 seconds. Kilo has a 60-second discovery timeout. The
 open menu checks for recovered lists for up to two minutes. The addon saves
 complete catalogs; searching, paging, filtering and selecting models happen
-locally without pixel-strip requests. **Check updates** reads the bridge's latest
-published catalog; it does not launch discovery. With automatic probes disabled,
-it continues to use the saved list or the agent's configured default rather than
-fetching a new catalog. In reload transport mode, a manual
-reload receives updates. The displayed timestamp identifies cached data, and a
-failed refresh keeps the last usable list. Unsupported/unavailable discovery does
-not invent models: use the agent's configured default. Model, variant,
+locally without pixel-strip requests. **Check updates** explicitly requests a
+fresh model catalog for the selected agent even when automatic probes are
+disabled. The bridge supports discovery for AGY, Claude, Codex, Grok and Kilo.
+In reload transport mode, the button submits the request with a reload. Reload
+again after discovery to receive the results. The timestamp identifies when the
+catalog was fetched. If discovery fails, settings show the reason and keep the
+last usable list. Hermes uses its configured model. Model, variant,
 effort and permission choices apply per chat; changing them starts a new agent
 session while preserving the displayed transcript. Selections automatically travel
 with the next chat message; there is no agent prompt to configure them. Voice
@@ -190,24 +190,43 @@ data are private. Do not post them in bug reports or include them in shared ZIPs
 
 ## Updates and troubleshooting
 
+- **Sign in:** In `/wow-ai settings`, select the agent and click **Sign in**.
+  Complete the provider's prompts in the desktop window. The window uses
+  WoWAI's private profile, including when your normal CLI already has a
+  separate sign-in. After signing in, use **Check connection** or resend.
+  This control is available on Windows for Claude, Codex, Kilo, Grok, and AGY.
+- **Check connection:** Open `/wow-ai settings` and choose **Check connection**.
+  The report compares the loaded addon with the bridge's build and confirms
+  that the request and reply reached their destinations. For AGY, Claude,
+  Codex, and Kilo, it sends one live read-only Goblin Eye health query through
+  the selected CLI's private profile. The check uses a fresh session. A sign-in,
+  tool approval or delivery problem is shown where it can be identified.
 - **Agent missing / no reply:** check the bridge banner, run/log into that CLI
   manually in `Goblin-Eye-Chat`, and reconnect. A chat can select another agent.
 - **MCP missing:** run setup, then start the CLI in the chat folder and approve
   project trust. Existing global servers belong to you; review conflicting
   duplicate `goblin_eye`/`goblin-eye` definitions in your client.
-- **AGY acknowledges but cannot research:** Antigravity print mode denies tool
-  calls that still require approval. Configure scoped `mcp(goblin-eye/TOOL_NAME)`
-  allow rules for the read-only tools you authorize in Antigravity's permission
-  settings, then send the request again. WoWAI reports these soft denials as an
-  incomplete request even if AGY labels its acknowledgement `SUCCESS`.
+- **AGY acknowledges but cannot research:** Setup writes the Goblin Eye server
+  to the chat workspace's `.agents/mcp_config.json` and repairs an existing
+  Goblin Eye connection in the private Antigravity profile. Selecting AGY
+  during setup also registers the server in that profile. Check AGY's connection
+  from the WoWAI profile. Antigravity print mode declines actions that still
+  need approval. Use a scoped `mcp(goblin-eye/TOOL_NAME)` permission for each
+  required research tool, or `mcp(goblin-eye/*)` for the read-only Goblin Eye
+  server. WoWAI reports soft denials even when AGY labels the reply `SUCCESS`.
+  The bridge supplies the configured project guidance on fresh and resumed
+  AGY turns. Requests that need a specific local file require separate approval.
+  AGY research mode uses read-only review settings and keeps the profile's
+  existing permission rules. An explicit CLI settings override takes precedence.
 - **No current models:** refresh the model catalog or enter a known model ID.
 - **Another bridge owns the files:** stop the earlier chat bridge; run one only.
 - **Moved installation:** stop the bridge and rerun setup from the new folder
   with the same WoW client/account. It repairs local paths and preserves settings.
 - **Upgrading:** extract the new ZIP separately. With both servers stopped, copy
   your own `data`, core `config.json`, and `wow-ai/bridge` local config/state/
-  transcripts/speech-settings files. Rerun setup to repair paths and install the
-  new addon, then restart WoW. Do not overwrite new bridge source with old source.
+  transcripts/speech-settings files. Copy existing chat workspace provider
+  settings you want to keep. Rerun setup to repair the managed server paths
+  and install the addon. Then start WoW and the chat bridge.
 - **Grayed playback buttons:** wait for current playback or use Stop, then refresh
   voice status. Older replies need to remain in the local transcript.
 - **Audio error:** test an installed Windows voice and check your output device.

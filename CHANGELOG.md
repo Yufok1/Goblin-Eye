@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- Search item stats and effect text across installed catalogs and saved item variants,
+  with source-specific values and paginated results.
+- Keep the dashboard responsive during imports and share concurrent refreshes.
+- Support Alts Forever 1.16.0 and compatible version-only updates, including
+  fractional equipped item levels. Wrap waypoint instructions in the WoWAI arrow panel.
+- Include only the chat workspace instructions in the public distribution.
+
+- Compute auction price counts and newest dates in one pass for source health
+  and the economic summary.
+
+- Use the latest saved AHledger listing scan for local mob-valuation asks,
+  with the source snapshot ID and capture time.
+- Rank comparable mob coin and vendor subtotals across the indexed world with
+  level, zone, rank, creature type and minimum value filters.
+
+- Accept reviewed AHledger 0.15.1 scan headers and preserve the server number,
+  realm provenance, and ruleset when present. Scans without a named realm
+  still require identity before import. Restore the existing Alts observation
+  extension for reviewed versions 1.13.0 and 1.13.1.
+
+- Import Drop Tables' published loot samples and EverlookDB's versioned item
+  and NPC catalogs. Expose per-mob coin and item valuations with source
+  denominators, vendor prices, dated ask scenarios, and coverage counts.
+
 - Isolate writable agent profiles, AppData, temporary files and tool/model
   caches under the installation's non-system-drive runtime folder. Reject C:
   and linked storage paths, preserve supported sign-ins through a one-time

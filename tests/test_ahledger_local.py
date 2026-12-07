@@ -10,6 +10,7 @@ from goblin_eye.ingestion.ahledger_local import (
     LocalAHLedgerAdapter, LocalAHLedgerWatcher, parse_scan_file,
 )
 from goblin_eye.repository import Database
+from goblin_eye.research_queries import ResearchQueries
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -81,6 +82,24 @@ class LocalAHLedgerTests(unittest.TestCase):
         self.assertEqual(profile['region'], 'unknown')
         self.assertEqual(profile['ruleset'], 'unknown')
 
+    def test_0151_preserves_realm_provenance_and_keeps_realm_less_scans_unassigned(self):
+        self.selected()
+        identified = self.scan(addon='0.15.1', server=9876, realmBy='server', region='us')
+        unassigned = self.scan(addon='0.15.1', server=9876, ruleset='pvp', realm='', ts=1790980300)
+        other = self.scan(addon='0.15.1', server=9876, realmBy='records', realm='Other', ts=1790980200)
+        self.save([identified, self.scan(ts=1790980100), unassigned, other])
+        adapter = LocalAHLedgerAdapter()
+        result = adapter.import_file(self.db, self.path)
+        self.assertEqual((result.records, result.snapshots), (2, 2))
+        self.assertTrue(any('missing realm' in warning for warning in result.warnings))
+        self.assertTrue(any('other market' in warning for warning in result.warnings))
+        with self.db.transaction() as c:
+            snapshot = c.execute('SELECT id FROM snapshots ORDER BY captured_at').fetchone()[0]
+            self.assertEqual(auction_policy.market_profile(c)['ruleset'], 'unknown')
+        header = ResearchQueries(self.db).scan_provenance(snapshot)['source_header']
+        self.assertEqual((header['server'], header['realmBy']), (9876, 'server'))
+        self.assertEqual(adapter.import_file(self.db, self.path).snapshots, 0)
+
     def test_unknown_identity_is_never_filled_from_configuration_or_other_scans(self):
         self.selected()
         scans = [self.scan(realm=value, ts=1790980000+i) for i, value in enumerate(('', ' ', 'unknown', 'UNKNOWN'))]
@@ -108,7 +127,10 @@ class LocalAHLedgerTests(unittest.TestCase):
         LocalAHLedgerAdapter().import_file(self.db, self.path)
         cases = (dict(realm=99), dict(faction='Unexpected'), dict(region=False),
                  dict(build=''), dict(addon=''), dict(full=1), dict(count=2),
-                 dict(realm='', data='not an auction row'), dict(data='4306:0:1000:0:1'))
+                 dict(realm='', data='not an auction row'), dict(data='4306:0:1000:0:1'),
+                 dict(server=True), dict(server=-1), dict(realmBy='unreviewed'),
+                 dict(realm='', realmBy='records'), dict(realm='', ruleset='invalid'),
+                 dict(ruleset='pvp'), dict(unreviewed='field'))
         for changes in cases:
             with self.subTest(changes=changes):
                 self.save([self.scan(ts=1790980200), self.scan(ts=1790980300, **changes)])

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 from http import HTTPStatus
+from concurrent.futures import Future
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import ipaddress
 import mimetypes
 import socket
+import sqlite3
+import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -18,12 +22,40 @@ from goblin_eye.ingestion.alts_forever import AltsForeverWatcher
 from goblin_eye.ingestion.static_watcher import QuestieDbWatcher, MapzerothWatcher
 from goblin_eye.ingestion.official import BlizzardResearchWatcher
 from goblin_eye.repository import Database
+from goblin_eye.repository.database import is_database_busy
 from goblin_eye.services import PROJECT_ROOT, ResearchService
 
 
 class LocalHTTPServer(ThreadingHTTPServer):
     # Windows SO_REUSEADDR can allow stale and new servers to share the port.
     allow_reuse_address = False
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._overview_lock = threading.Lock()
+        self._pending_overview: Future | None = None
+
+    def dashboard_overview(self, service: ResearchService) -> dict:
+        # Visible tabs requesting the same overview can share the current read.
+        with self._overview_lock:
+            pending = self._pending_overview
+            if pending is None:
+                self._pending_overview = Future()
+            current = self._pending_overview
+        if pending is not None:
+            return pending.result()
+        try:
+            sources = service.sources()
+            overview = {"sources": sources, "summary": service.summary(source_health=sources),
+                        "observations": service.market_observations(limit=250)}
+            current.set_result(overview)
+            return overview
+        except BaseException as error:
+            current.set_exception(error)
+            raise
+        finally:
+            with self._overview_lock:
+                self._pending_overview = None
 
     def server_bind(self) -> None:
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -37,7 +69,13 @@ class RequestHandler(BaseHTTPRequestHandler):
     static_roots: tuple[Path, ...]
 
     def log_message(self, format: str, *args) -> None:
-        print(f"[goblin-eye] {self.address_string()} {format % args}")
+        print(f"[goblin-eye] {self.address_string()} {format % args}\n", end="")
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
+            self.close_connection = True
 
     def _json(self, value, status: HTTPStatus = HTTPStatus.OK) -> None:
         body = json.dumps(value, ensure_ascii=False).encode("utf-8")
@@ -45,6 +83,8 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if status == HTTPStatus.SERVICE_UNAVAILABLE:
+            self.send_header("Retry-After", "5")
         self.end_headers()
         self.wfile.write(body)
 
@@ -55,6 +95,13 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._get()
         except (ValueError, TypeError, KeyError) as exc:
             self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+        except sqlite3.OperationalError as exc:
+            self._database_error(exc)
+
+    def _database_error(self, error: sqlite3.OperationalError) -> None:
+        if not is_database_busy(error):
+            raise error
+        self._json({"error": "Database is busy. Try again shortly."}, HTTPStatus.SERVICE_UNAVAILABLE)
 
     def do_POST(self) -> None:
         try:
@@ -95,6 +142,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             self._json({'error':'not found'}, HTTPStatus.NOT_FOUND)
         except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
             self._json({'error':str(exc)}, HTTPStatus.BAD_REQUEST)
+        except sqlite3.OperationalError as exc:
+            self._database_error(exc)
 
     def _get(self) -> None:
         parsed = urlparse(self.path)
@@ -111,13 +160,20 @@ class RequestHandler(BaseHTTPRequestHandler):
             value = service.companion.get(entry_id)
             self._json(value or {'error':'not found'}, HTTPStatus.OK if value else HTTPStatus.NOT_FOUND)
             return
-        if path in ('/api/world-search', '/api/acquisition-search', '/api/scan-summary', '/api/history-coverage'):
+        if path in ('/api/world-search', '/api/acquisition-search', '/api/item-stat-keys', '/api/items-by-stat', '/api/items-by-effect', '/api/scan-summary', '/api/history-coverage',
+                    '/api/killable-mob-values','/api/mob-profile','/api/mob-profiles','/api/mob-valuation', '/api/mob-valuation-coverage', '/api/mob-valuations', '/api/farming'):
             # Use the same schema, bounds and defaults as the agent interface.
             from goblin_eye.mcp_server import McpServer, TOOLS
             name = {'/api/world-search':'search_world_entities', '/api/acquisition-search':'search_acquisition_sources',
-                '/api/scan-summary':'get_scan_summary', '/api/history-coverage':'get_history_coverage'}[path]
+                '/api/item-stat-keys':'list_item_stats','/api/items-by-stat':'search_items_by_stat', '/api/items-by-effect':'search_items_by_effect',
+                '/api/scan-summary':'get_scan_summary', '/api/history-coverage':'get_history_coverage',
+                '/api/mob-valuation':'get_mob_valuation', '/api/mob-valuation-coverage':'get_mob_valuation_coverage',
+                '/api/killable-mob-values':'search_killable_mob_values','/api/mob-profile':'get_mob_profile','/api/mob-profiles':'search_mob_profiles',
+                '/api/mob-valuations':'search_mob_valuations', '/api/farming':'search_mob_valuations'}[path]
             properties = next(t['inputSchema']['properties'] for t in TOOLS if t['name']==name)
-            arguments = {k: int(v[0]) if properties.get(k,{}).get('type')=='integer' else v[0]
+            converters = {'integer': int, 'number': float,
+                          'boolean': lambda value: {'true': True, 'false': False}.get(value.lower(), value)}
+            arguments = {k: converters.get(properties.get(k,{}).get('type'), str)(v[0])
                 for k,v in query.items()}
             self._json(McpServer(service)._call(name, arguments, agent_view=False));return
         if path == '/api/scans':
@@ -148,6 +204,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                 return
             self._json(value or {"error": "not found"}, HTTPStatus.OK if value else HTTPStatus.NOT_FOUND)
+            return
+        if path == "/api/dashboard":
+            result = self.server.dashboard_overview(service)
+            if arg("include_next_data") == "1":
+                result = {**result, "nextData": service.next_data()}
+            self._json(result)
             return
         if path == "/api/health":
             self._json({"status": "ok", **service.summary()})
@@ -223,9 +285,6 @@ class RequestHandler(BaseHTTPRequestHandler):
             value = service.item(item_id)
             self._json(value or {"error": "not found"}, HTTPStatus.OK if value else HTTPStatus.NOT_FOUND)
             return
-        if path == "/api/farming":
-            self._json(service.farming())
-            return
         if path == "/api/sources":
             self._json(service.sources())
             return
@@ -278,7 +337,7 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def serve(database: Database, settings: Settings) -> None:
+def prepare_alts_export(database: Database, settings: Settings) -> None:
     if settings.auto_import_alts_forever:
         from goblin_eye.ingestion.item_export_setup import ensure_item_exports
         try:
@@ -297,6 +356,10 @@ def serve(database: Database, settings: Settings) -> None:
                 c.execute('''INSERT INTO sources(source_key,name,source_type,trust_rank,last_error)
                     VALUES ('local-alts-forever-export','Alts numeric export setup','local_configuration',1,?)
                     ON CONFLICT(source_key) DO UPDATE SET last_error=excluded.last_error''',(str(error),))
+
+
+def serve(database: Database, settings: Settings) -> None:
+    prepare_alts_export(database, settings)
     RequestHandler.database = database
     RequestHandler.settings = settings
     RequestHandler.static_roots = (PROJECT_ROOT / "web" / "dist", PROJECT_ROOT / "web" / "public")
@@ -355,7 +418,11 @@ def serve(database: Database, settings: Settings) -> None:
     print(f"{settings.display_name} running at http://{settings.host}:{settings.port}")
     print("Every in-game action remains manual. Press Ctrl+C to stop.")
     try:
-        server.serve_forever()
+        # Keep WAL open between requests and watcher passes. Otherwise the
+        # last connection can take an exclusive lock for checkpoint/cleanup.
+        with closing(database.connect()) as anchor:
+            anchor.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchall()
+            server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:

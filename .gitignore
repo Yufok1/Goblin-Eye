@@ -40,6 +40,7 @@ Thumbs.db
 # Per-player optional chat connections and assets
 /Goblin-Eye-Chat/kilo.json
 /Goblin-Eye-Chat/.claude/
+/Goblin-Eye-Chat/.agents/mcp_config.json
 /wow-ai/voice-lab/
 /wow-ai/backups/
 
@@ -47,3 +48,7 @@ Thumbs.db
 
 # Private recovery handoff
 /RESTORATION.md
+/docs/HELLFIRE_FARM_HANDOFF.md
+/docs/LOOT_BASELINE_ACCEPTANCE.md
+/Goblin-Eye-Chat/*
+!/Goblin-Eye-Chat/AGENTS.md

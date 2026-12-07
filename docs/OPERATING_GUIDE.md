@@ -21,6 +21,8 @@ from C:. The chat bridge has its own agent sign-ins; see IN_GAME_CHAT.md.
 | Item uses | search_items, get_item_research, get_recipe_evidence |
 | Acquisition | search_acquisition_sources or get_item_acquisition, then get_world_entity |
 | NPCs and locations | search_world_entities with zone/level/rank filters |
+| Mob coin and drops | get_mob_valuation by NPC ID, then page item contributions. Use get_mob_valuation_coverage for catalog gaps |
+| Rank mobs by coin and vendor value | search_mob_valuations with level, zone or minimum-value filters |
 | Asking prices | get_market_depth for an explicit market and source |
 | Supply | get_scan_summary (listed supply, not completed sales) |
 | History | get_history_coverage, then dated price or scan queries |
@@ -86,6 +88,15 @@ there is no embedded AI model or game automation. See IN_GAME_CHAT.md. Every in-
 
 ## Equipment and item properties
 
+`list_item_stats` discovers the numeric keys actually present in the selected item sources, including native
+fields that have no normalized name. Use any returned key with `search_items_by_stat`. Minimum and maximum
+filters use the exact key and its original units. Source-prefixed keys also expose numeric catalog metadata.
+`search_items_by_effect` accepts arbitrary descriptions such as “restores mana” or “movement speed”.
+Separate alternatives with OR. Read the quoted text for restrictions, duration and trigger.
+These tools default to active catalogs and saved exact-link observations across all levels.
+Filter explicitly with `scope`, `max_required_level`, or `include_classic`. Follow `next_offset` through the selected scope.
+Exact-link evidence can include suffix or enchant stats. Follow the item ID to market depth when auction availability matters.
+
 Use the existing `get_character_snapshot` and `get_item_research` tools. Forever Guide ItemCatalogData.lua, GearData.lua and ItemStatsData.lua import through its existing watcher independently of WoWAI. Character results include explicit slot names, observed item names/links/quality, per-item property variants and shared provenance. Item research keeps properties in compact and full replies. Slots absent from the save remain not_recorded; an explicitly nil slot is recorded_empty. Ranged is separate from Off Hand.
 
 The catalogs can disagree on quality, levels or stats; their assertions stay separate with build and Classic fallback labels. Spell power, spell damage and school damage stay distinct unless equivalence is verified. Duplicate stat keys remain arrays in stats_raw and are omitted from normalized stats rather than summed. Base stats do not resolve bonus IDs, random suffixes or enchants from modern links. The optional Alts extension supplies timestamped client item and character-sheet observations; unsupported or uncaptured fields remain unknown. Do not call an item an upgrade, BiS or a Shadow Wrath item by its name/color alone.
@@ -93,3 +104,103 @@ The catalogs can disagree on quality, levels or stats; their assertions stay sep
 For exact full-link observations, permanent enchants, Questie completion and report preflight, follow [Reliable gear research](GEAR_RESEARCH.md). These imports use the existing data addons and are independent of WoWAI.
 
 Research coverage: narrow broad searches before paging. Follow next_offset for each chosen scope; report unsearched pages and missing metadata explicitly. Never claim no candidates from a partial page. Return fewer verified targets rather than filling a requested count with unsupported upgrades. Quest level filters use quest difficulty, not acceptance level; verify required level and prerequisites separately. Baseline dungeon drops remain classic_baseline, not verified Forever loot. Historical character observations are limited to evidence known at snapshot import; static catalogs remain current enrichment.
+
+## Mob loot valuation
+
+Import the published [Drop Tables shared export](https://github.com/valcheffnet/DropTables/blob/main/data/shared.json)
+and the [EverlookDB NPC and item catalogs](https://everlookdb.com/data.html) as files.
+The NPC catalog adds names that are searchable before loot evidence is available.
+
+```powershell
+.\python\python.exe -m goblin_eye init
+.\python\python.exe -m goblin_eye import-drop-tables .\shared.json
+.\python\python.exe -m goblin_eye import-everlook-catalog .\npcs.json
+.\python\python.exe -m goblin_eye import-everlook-catalog .\items.json
+.\python\python.exe -m goblin_eye import-classic-loot .\ClassicDB_1_12_1_z2815.sql.gz
+```
+
+Use `get_mob_valuation(npc_id=...)` or `/api/mob-valuation?npc_id=...`.
+For a roster-wide estimate, `search_killable_mob_values` pages solo Forever
+corpse coin plus vendor proceeds, with priced rows first. A build-matched
+Forever rule takes precedence. Public Drop Tables samples can supply a modeled
+per-kill subtotal when their denominator supports it. These samples can span
+builds. The response reports the source, counts and missing evidence.
+Use `get_mob_valuation(npc_id=...,unit_basis="forever_per_kill")` for the
+contributions or the separate per-opened-corpse figure. Static hostility or a
+Forever loot association identifies a candidate. The default includes unlocated
+NPCs with combat evidence. Use `farm_scope="catalog"` to include unresolved
+identities or `farm_scope="located"` for faction and location filters.
+Mob discovery uses the active game catalogs. Solo vendor lookup and ranking default to `forever_tables`. A missing Forever rule returns an unknown amount. Explicit `unit_basis="classic_baseline_table"` selects the historical comparison. The importer
+checks the archive SHA-256, loads the creature, reference, skinning and pickpocket
+tables, and records their source revision. The Classic subtotal covers corpse coin
+and unconditional drops. Grouped picks share a roll. Reference rolls and expected
+stack sizes determine expected units. Unresolved groups and conditions appear as
+gaps. A cross-version match requires the NPC ID and a corroborating catalog name.
+The optional community audit compares the Classic result with the public Forever estimate and flags
+comparable known subtotals that differ by a factor of two or more.
+[Download the supported stock ClassicDB archive](https://raw.githubusercontent.com/cmangos/classic-db/28ef6259c782928b08a8dc9cacf6bc02e64f2b29/Full_DB/ClassicDB_1_12_1_z2815.sql.gz).
+
+For community detail use `unit_basis="community"`. For community rankings use
+`unit_basis="provider_modeled_per_kill"`. The default community scenario uses
+vendor prices and the source's group-size-one bucket.
+Where the feed provides an empty-corpse factor, the modeled per-kill estimate is
+the recorded quantity or copper per opened corpse times the published
+lootable-to-kill ratio. Equal counts also qualify for a solo sample whose
+lineage contains only EG Link. Other equal-count samples remain per opened corpse. The feed
+has upstream estimates, mixed builds, and incomplete zero-coin evidence.
+Catalog builds are separate from loot observation builds. The feed omits quest
+items, pickpocketing, container contents and instance difficulty.
+
+Skinning requires an explicit `skinning_per_kill` scenario input for eligible
+characters. A container drop uses its vendor value in the default valuation.
+An optional `ask_market` and `ask_source` select dated gross asks for supported
+stackable base items. Local AHledger uses the lowest unit buyout from the
+latest saved scan for the selected market and reports the snapshot ID and capture
+time. The item uses vendor value when it is higher or when a matching quote is
+unavailable. Sales, fees and variant prices require separate
+evidence. Use `get_mob_valuation_coverage(catalog_build=...)` for counts of
+unique NPCs with combat, coin, item-quantity and vendor-price evidence.
+
+`search_mob_valuations(max_level=42,min_value_copper=500)` ranks the indexed
+farm candidates. When QuestieDB is installed, the default requires a static
+coordinate pair within the area's percentage bounds and excludes NPCs marked
+friendly to the selected market faction. An unknown faction excludes only
+NPCs known friendly to both sides. Use `player_faction` to override that choice.
+Remaining candidates may be neutral, conditional or hostile. Static coordinates
+can include instances and establish neither current availability nor respawn rate.
+Use `farm_scope="catalog"` to include friendly and unlocated entries in the
+valuation scope, or `farm_scope="located"` to require coordinates even when the
+location catalog is absent. Farm exclusions are counted before valuation.
+
+`get_mob_profile` takes any indexed NPC ID. It returns the available Forever catalog type and level assertions. Use `include_classic=true` only for an explicit historical HP, spell or respawn comparison. Page spells and map points with `ability_offset` and `coordinate_offset`.
+`search_mob_profiles` accepts a level range alone or an optional name, family
+or type. Its level filter accepts overlap. Its optional shared-display matches
+are visual leads. To filter a valuation search by camp, supply `min_cluster_points`
+and `cluster_radius` in area-map percentage points. Live population, competition
+and actual Forever level frequencies are unavailable from these static inputs.
+
+Coin detail compares the solo average per opened corpse to the upper bound of
+the Classic coin table. A mean above that bound flags a discrepancy even when
+the Forever per-kill denominator is unknown. The default NPC lookup returns an unknown subtotal and the missing table when its Forever rules are absent. Mob profiles retain NPC identities while suppressing encounter-derived and mixed-origin attributes. Rankings
+keep each selected denominator and source basis separate.
+
+The minimum-value filter above selects
+NPCs with a modeled per-kill subtotal of at least 5s. Level caps use the highest
+level in each NPC's active evidence. Follow `next_offset` for more results.
+Set `include_unvalued=true` with no positive minimum to page through matching
+catalog NPCs with unknown values after the estimated values. Use
+`unit_basis="per_opened_corpse"` to compare public records on that denominator.
+Use `loot_build` to require an exact published loot build. Data from datasets
+with mixed or unknown loot builds has no exact build match.
+Compare the coin and vendor estimates, provider-reported kills and opened
+corpses, and each row's missing evidence. Unknown coin or unpriced drops can
+leave the known subtotal partial. The response also shows the top vendor
+contributions and counts of excluded NPCs. Use `get_mob_valuation` for sample
+provenance and item contribution pages for any result.
+
+The database retains the original export, revision hash, and contributing
+sources. The estimates use one shared export revision without re-adding other
+sites' reports from its contributing sources. Credit goes to Drop Tables
+contributors and its named upstream sources. The shared data is distributed
+under [CC BY-SA 4.0 with upstream attribution](https://github.com/valcheffnet/DropTables/blob/main/LICENSE-DATA).
+EverlookDB details its sources in [Credits and licenses](https://everlookdb.com/credits.html).

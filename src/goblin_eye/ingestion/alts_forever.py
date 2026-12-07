@@ -72,9 +72,13 @@ def parse_alts_file(path: Path) -> dict:
         for field in ("updated", "seen", "playedAt", "bankAt"):
             if char.get(field) is not None:
                 _integer(char[field], field, 1, 253402300799)
-        for field in ("money", "xp", "xpMax", "rested", "played", "ilvl"):
+        for field in ("money", "xp", "xpMax", "rested", "played"):
             if char.get(field) is not None:
                 _integer(char[field], field)
+        # Equipped item level is an average. Alts Forever 1.15 saves two decimal places.
+        ilvl = char.get("ilvl")
+        if ilvl is not None and (type(ilvl) not in (int, float) or not 0 <= ilvl <= 2**63-1):
+            raise ValueError("Invalid ilvl")
         for field in ("bags", "bank", "mail", "equip"):
             if char.get(field) is not None:
                 _counts(char[field], field)

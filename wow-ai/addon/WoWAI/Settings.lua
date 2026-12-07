@@ -19,11 +19,11 @@ local function Request(page,refresh)
 end
 function AI.RefreshChatSettings()
  local f=window;if not f or not f:IsShown() then return end
- local c,s,v,agents,agent=AI.ChatSettingsContext(f.chat)
+ local c,s,v,agents,agent,_,refreshing,refreshError,checkReport,checking=AI.ChatSettingsContext(f.chat)
  if not c then f:Hide();return end
  local loading=not v or v.status=="loading"
  local catalogError=v and v.error
- if catalogError and catalogError:find("timed out",1,true) then catalogError="Last model refresh timed out. The bridge retries automatically." end
+ if catalogError=="" then catalogError=nil end
  f.title:SetText(Safe("Settings - " .. c.name))
  f.current:SetText(Safe("Next message: " .. agent .. " | " .. ((c.model or "")~="" and c.model or "configured default")))
  f.defaults:SetText(Safe("Configured model: " .. (v and v.default_model~="" and v.default_model or "agent default") .. " | permissions: " .. (v and v.permission or "waiting for bridge")))
@@ -31,8 +31,23 @@ function AI.RefreshChatSettings()
   local id=agents[i];b:SetShown(id~=nil);b.agent=id;b:SetText(Safe(id or ""));b:SetEnabled(id~=agent)
  end
  f.freeButton:SetEnabled(agent=="kilo");f.freeButton:SetText(f.free and "Free only: ON" or "Free only: OFF")
- f.status:SetText(Safe(loading and "Waiting for the bridge's background model catalog..." or (v and v.status=="ready" and (v.total .. " matches / " .. v.catalog_total .. " models. Cached " .. date("%H:%M:%S",v.fetched_at) .. "." .. (v.error~="" and v.error and " Refresh failed; using saved list." or "")) or (catalogError or "Start the bridge to receive model lists."))))
  local ready=v and v.status=="ready" and not loading
+ local status
+ if refreshing and not checking then
+  status=s.mode=="reload" and "Checking models. Reload the UI again to receive the results." or "Checking for model updates..."
+ elseif refreshError or catalogError then
+  status=(ready and "Saved list shown. " or "") .. (refreshError or catalogError)
+ elseif ready then
+  status=v.total .. " matches / " .. v.catalog_total .. " models. Cached " .. date("%H:%M:%S",v.fetched_at) .. "."
+ else
+  status="Check updates to fetch the selected agent's models."
+ end
+ f.refresh:SetEnabled(not refreshing)
+ f.check:SetEnabled(not refreshing)
+ f.signIn:SetEnabled(not refreshing and AI.CanSignIn(agent))
+ f.status:SetText(Safe(status))
+ f.help:SetShown(not checkReport)
+ f.checkReport:SetText(Safe(checkReport))
  for i,b in ipairs(f.rows) do
   local m=ready and v.items[i] or nil;b.model=m;b:SetShown(m~=nil)
   if m then
@@ -61,7 +76,7 @@ end
 function AI.ShowChatSettings(id)
  local c=AI.ChatSettingsContext(id);if not c then return end
  if not window then
-  local f=CreateFrame("Frame","WoWAIChatSettings",UIParent,"BackdropTemplate");f:SetSize(660,700);f:SetPoint("CENTER");f:SetFrameStrata("FULLSCREEN_DIALOG");f:SetClampedToScreen(true)
+  local f=CreateFrame("Frame","WoWAIChatSettings",UIParent,"BackdropTemplate");f:SetSize(660,723);f:SetPoint("CENTER");f:SetFrameStrata("FULLSCREEN_DIALOG");f:SetClampedToScreen(true)
   f:SetBackdrop(BG);f:SetBackdropColor(0.025,0.035,0.04,0.98);f:EnableMouse(true);f:SetMovable(true);f:RegisterForDrag("LeftButton")
   f:SetScript("OnDragStart",function(self)self:StartMoving()end);f:SetScript("OnDragStop",function(self)self:StopMovingOrSizing()end)
   tinsert(UISpecialFrames,"WoWAIChatSettings")
@@ -75,7 +90,7 @@ function AI.ShowChatSettings(id)
   f.search=CreateFrame("EditBox",nil,f,"InputBoxTemplate");f.search:SetSize(272,22);f.search:SetPoint("TOPLEFT",24,-120);f.search:SetAutoFocus(false);f.search:SetMaxLetters(100)
   f.search:SetScript("OnEnterPressed",function(self)self:ClearFocus();Request(1)end);f.search:SetScript("OnEscapePressed",function(self)self:ClearFocus()end)
   Button(f,"Search",305,120,72,function()f.search:ClearFocus();Request(1)end)
-  Button(f,"Check updates",382,120,108,function()f.catalogPollUntil=GetTime()+120;Request(1,true)end)
+  f.refresh=Button(f,"Check updates",382,120,108,function()f.catalogPollUntil=GetTime()+120;f.nextCatalogPoll=nil;Request(1,true)end)
   f.freeButton=Button(f,"Free only: OFF",496,120,147,function()f.free=not f.free;Request(1)end)
   f.status=Text(f,16,151,625)
   f.rows={}
@@ -101,8 +116,18 @@ function AI.ShowChatSettings(id)
   f.echo=Button(f,"",16,608,190,function()local _,s=AI.ChatSettingsContext(f.chat);local order={summary="full",full="off",off="summary"};s.echo=order[s.echo] or "summary";AI.RefreshChatSettings()end)
   Button(f,"A-",215,608,45,function()local _,s=AI.ChatSettingsContext(f.chat);s.fontSize=math.max(11,s.fontSize-1);AI.Render();AI.RefreshChatSettings()end)
   Button(f,"A+",266,608,45,function()local _,s=AI.ChatSettingsContext(f.chat);s.fontSize=math.min(22,s.fontSize+1);AI.Render();AI.RefreshChatSettings()end)
-  f.font=Text(f,320,614,140)
-  Text(f,16,643,625):SetText("Model and reasoning choices apply to this chat's next message. Changing them starts a fresh agent session; visible history stays. Research uses saved addon files. Echo, text size and voice settings apply across chats. Research mode only tightens configured permissions.")
+  f.font=Text(f,320,614,105)
+  f.signIn=Button(f,"Sign in",429,608,80,function()
+   f.catalogPollUntil=GetTime()+120;f.nextCatalogPoll=nil
+   AI.RequestAgentSignIn(f.chat);AI.RefreshChatSettings()
+  end)
+  f.check=Button(f,"Check connection",515,608,128,function()
+   f.catalogPollUntil=GetTime()+120;f.nextCatalogPoll=nil
+   AI.CheckProviderConnection(f.chat);AI.RefreshChatSettings()
+  end)
+  f.checkReport=Text(f,16,643,625)
+  f.help=Text(f,16,643,625)
+  f.help:SetText("Model and reasoning choices apply to this chat's next message. Changing them starts a fresh agent session; visible history stays. Research uses saved addon files. Echo, text size and voice settings apply across chats. Research mode only tightens configured permissions.")
   window=f
  end
  window.chat=c.id;window.selected=nil;window.free=false;window.search:SetText("");window:Show();Request(1)
@@ -110,7 +135,15 @@ function AI.ShowChatSettings(id)
  AI.SyncModelCatalogs()
 end
 function AI.PollSettingsCatalogs()
- if not window or not window:IsShown() or GetTime() > (window.catalogPollUntil or 0) then return end
- local _,_,v=AI.ChatSettingsContext(window.chat)
- if not v or v.status=="loading" or (v.status=="error" and v.error and v.error:find("timed out",1,true)) then AI.SyncModelCatalogs() end
+ if not window or not window:IsShown() or not window.catalogPollUntil then return end
+ local now=GetTime()
+ if now>=window.catalogPollUntil then
+  window.catalogPollUntil=nil
+  AI.RefreshChatSettings()
+  return
+ end
+ if now<(window.nextCatalogPoll or 0) then return end
+ window.nextCatalogPoll=now+10
+ local _,_,v,_,_,_,refreshing=AI.ChatSettingsContext(window.chat)
+ if refreshing or not v or v.status=="loading" or (v.error and v.error:find("timed out",1,true)) then AI.SyncModelCatalogs() end
 end

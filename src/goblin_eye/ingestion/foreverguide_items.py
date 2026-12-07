@@ -25,11 +25,15 @@ GEAR_STATS = {"str":"strength", "agi":"agility", "sta":"stamina", "int":"intelle
     "sp":"spell_power", "hp":"healing_power", "sha":"shadow_damage", "fir":"fire_damage",
     "arc":"arcane_damage", "fro":"frost_damage", "nat":"nature_damage", "hol":"holy_damage",
     "mp5":"mana_per_5_seconds", "dps":"weapon_dps", "armor":"armor", "barmor":"bonus_armor",
-    "shit":"spell_hit_rating", "scrit":"spell_crit_rating", "shaste":"spell_haste_rating"}
+    "shit":"spell_hit_rating", "scrit":"spell_crit_rating", "shaste":"spell_haste_rating",
+    "crit":"crit_rating", "hit":"hit_rating", "ap":"attack_power", "rap":"ranged_attack_power",
+    "fap":"feral_attack_power", "def":"defense_rating", "dodge":"dodge_rating", "parry":"parry_rating",
+    "block":"block_rating", "bv":"block_value"}
 TOOLTIP_STATS = {"str":"strength", "agi":"agility", "sta":"stamina", "int":"intellect", "spi":"spirit",
     "splpwr":"spell_power", "spldmg":"spell_damage", "splheal":"healing_power", "shares":"shadow_resistance",
     "manargn":"mana_per_5_seconds", "healthrgn":"health_per_5_seconds", "splpen":"spell_penetration",
     "atkpwr":"attack_power", "rgdatkpwr":"ranged_attack_power", "feratkpwr":"feral_attack_power",
+    "splhitrtng":"spell_hit_rating", "splcritstrkrtng":"spell_crit_rating", "splhastertng":"spell_haste_rating",
     "critstrkrtng":"crit_rating", "hitrtng":"hit_rating", "hastertng":"haste_rating",
     "defrtng":"defense_rating", "dodgertng":"dodge_rating", "parryrtng":"parry_rating",
     "blockrtng":"block_rating", "exprtng":"expertise_rating", "armorpenrtng":"armor_penetration_rating",

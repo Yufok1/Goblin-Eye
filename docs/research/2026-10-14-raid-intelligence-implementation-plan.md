@@ -2,7 +2,7 @@
 
 Prepared October 14, 2026. Scope authorized by the user: verify the supplied Deep Research report and produce a concrete implementation plan. Subsequent clarification makes DBM's encounter modules a central proposed input. This document is a plan; no runtime feature, importer repair, addon installation or live observation was performed.
 
-Input: [user-supplied research report](<C:/Users/Jeff Towers/.codex/attachments/ae5b9711-72f0-447d-824b-d71b9937a154/Pasted text.txt>), SHA-256 `3ad89b38744b4f6d5c68a5523d222547eb1170090e2f6508a921adbb37b90fcb`. The [earlier local audit](D:/End-Game/ended_game/codex_playground/Goblin-Eye/docs/research/2026-10-14-dynamic-data-audit.md) remains useful context. Source health was refreshed at 21:46:55 UTC; all seven active dataset summaries were paged, with no next page.
+Input: user-supplied research report. The [earlier local audit](../../docs/research/2026-10-14-dynamic-data-audit.md) remains useful context. Source health was refreshed at 21:46:55 UTC; all seven active dataset summaries were paged, with no next page.
 
 ## Decision
 
