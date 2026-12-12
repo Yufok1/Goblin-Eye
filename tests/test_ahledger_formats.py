@@ -1,8 +1,9 @@
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from goblin_eye.history import MarketHistory, parse_price_table
 from goblin_eye.ingestion.ahledger import AHLedgerPublicApiAdapter, Download
@@ -94,6 +95,21 @@ class AHLedgerFormatTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT count(*) FROM source_documents').fetchone()[0], before)
             self.assertEqual(c.execute('SELECT count(*) FROM price_observations').fetchone()[0], 1)
             self.assertEqual(c.execute("SELECT last_error FROM sources WHERE source_key='ahledger'").fetchone()[0], 'previous error')
+
+    def test_identity_requests_are_paced_and_retry_the_provider_delay(self):
+        stop = Mock()
+        stop.is_set.return_value = False
+        stop.wait.return_value = False
+        adapter = AHLedgerPublicApiAdapter(stop)
+        url = 'https://api.ahledger.com/v1/tooltip/' + MARKET
+        limited = HTTPError(url, 429, 'Too Many Requests', {'Retry-After': '7'}, None)
+        document = Download(url, b'{}', 'application/json', None)
+        with patch('goblin_eye.ingestion.ahledger.monotonic', side_effect=[0, 0, 7, 7, 8, 9.1]), \
+             patch('goblin_eye.ingestion.ahledger._download', side_effect=[limited, document, document]) as download:
+            self.assertIs(adapter._request('/v1/tooltip/' + MARKET, identity=True), document)
+            self.assertIs(adapter._request('/v1/items/2589?game=forever', identity=True), document)
+        self.assertEqual(download.call_count, 3)
+        self.assertEqual([round(call.args[0], 2) for call in stop.wait.call_args_list], [0, 7, 0, 1.1])
 
 
 if __name__ == '__main__':

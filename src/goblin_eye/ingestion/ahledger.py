@@ -4,12 +4,14 @@ from .bounded import read_file, read_stream, resilient_run
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
 import threading
+from time import monotonic
 from typing import Any
-from urllib.parse import urlencode
 from urllib.error import HTTPError
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from goblin_eye.repository import Database
@@ -55,10 +57,44 @@ class AHLedgerPublicApiAdapter:
         notes="No key required at the public rate. Cached locally with AHledger attribution.",
     )
 
+    def __init__(self, stop: threading.Event | None = None):
+        self._stop = stop if stop is not None else threading.Event()
+        self._next_identity_request = 0.0
+
+    def _request(self, path: str, *, identity: bool = False) -> Download:
+        # Public item and tooltip calls share the 30-request/minute allowance.
+        # The market list and price tables have their own limits.
+        for attempt in range(2):
+            if self._stop.is_set():
+                raise InterruptedError('AHledger refresh stopped')
+            if identity:
+                if self._stop.wait(max(0, self._next_identity_request - monotonic())):
+                    raise InterruptedError('AHledger refresh stopped')
+                self._next_identity_request = monotonic() + 2.1
+            try:
+                return _download(path)
+            except HTTPError as exc:
+                if exc.code != 429 or attempt:
+                    raise
+                retry_after = exc.headers.get('Retry-After') if exc.headers is not None else None
+                delay = 60.0
+                if retry_after:
+                    try:
+                        delay = int(retry_after)
+                    except ValueError:
+                        try:
+                            retry_at = parsedate_to_datetime(retry_after)
+                            delay = (retry_at - datetime.now(timezone.utc)).total_seconds()
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+                exc.close()
+                if self._stop.wait(max(1, delay)):
+                    raise InterruptedError('AHledger refresh stopped')
+
     def sync(self, database: Database) -> ImportResult:
         retrieved = datetime.now(timezone.utc).isoformat()
         downloads: list[Download] = []
-        markets_download = _download("/v1/markets")
+        markets_download = self._request("/v1/markets")
         downloads.append(markets_download)
         market_payload = json.loads(markets_download.body)
         markets = [market for market in market_payload.get("markets", []) if market.get("game") == "forever"]
@@ -69,7 +105,7 @@ class AHLedgerPublicApiAdapter:
         price_tables: list[tuple[dict[str, Any], Download, int, list[list[str]]]] = []
         item_ids: set[int] = set()
         for market in markets:
-            download = _download(f"/v1/pricetable/{market['id']}")
+            download = self._request(f"/v1/pricetable/{market['id']}")
             downloads.append(download)
             _, observed, rows = parse_price_table(download.body, market['id'])
             observed_timestamp = int(datetime.fromisoformat(observed).timestamp())
@@ -90,14 +126,14 @@ class AHLedgerPublicApiAdapter:
         for offset in range(0, len(ordered_ids), 100):
             batch = ordered_ids[offset:offset + 100]
             path = f"/v1/tooltip/{tooltip_market}?{urlencode({'items': ','.join(map(str, batch))})}"
-            download = _download(path)
+            download = self._request(path, identity=True)
             downloads.append(download)
             payload = json.loads(download.body)
             item_records.extend((item, download.url) for item in payload.get("items", []))
         resolved_ids = {int(item["id"]) for item, _ in item_records}
         for item_id in sorted(item_ids - resolved_ids):
             try:
-                download = _download(f"/v1/items/{item_id}?game=forever")
+                download = self._request(f"/v1/items/{item_id}?game=forever", identity=True)
             except HTTPError as exc:
                 if exc.code == 404:
                     continue
@@ -204,8 +240,8 @@ class AHLedgerWatcher:
     def __init__(self, database: Database, refresh_minutes: int = 30):
         self.database = database
         self.refresh_seconds = max(60, refresh_minutes * 60)
-        self.adapter = AHLedgerPublicApiAdapter()
         self._stop = threading.Event()
+        self.adapter = AHLedgerPublicApiAdapter(self._stop)
         self._thread: threading.Thread | None = None
 
     def start(self) -> None:
@@ -218,6 +254,8 @@ class AHLedgerWatcher:
             try:
                 self.adapter.sync(self.database)
             except Exception as exc:
+                if self._stop.is_set():
+                    break
                 now = datetime.now(timezone.utc).isoformat()
                 with self.database.write_transaction() as connection:
                     connection.execute(

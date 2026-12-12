@@ -133,6 +133,40 @@ def _lua_string(data: bytes, quote_position: int) -> tuple[bytes, int]:
     raise ValueError("Unterminated Lua string")
 
 
+def _serialized_market_map(encoded: str, market: str) -> dict:
+    decoder = CborDecoder(encoded.encode('latin-1'))
+    decoded = decoder.decode()
+    if decoder.position != len(decoder.data):
+        raise ValueError(f"Auctionator market {market} contains trailing serialized data")
+    if not isinstance(decoded, dict):
+        raise ValueError(f"Auctionator market {market} did not decode to a map")
+    return _text_keys(decoded)
+
+
+def _market_table(encoded: Any, market: str) -> dict:
+    if isinstance(encoded, str):
+        return _serialized_market_map(encoded, market)
+    if not isinstance(encoded, dict):
+        raise ValueError(f"Auctionator market {market} did not decode to a map")
+    if 'serialized' not in encoded:
+        return encoded
+    # Auctionator 358 PartsSerialize writes a 1-based sequence of CBOR maps.
+    # Its migration can also stamp version on an inactive market's wrapper.
+    indices = encoded.keys() - {'serialized', 'version'}
+    if (encoded['serialized'] is not True or not indices
+            or any(type(i) is not int or not 1 <= i <= len(indices) for i in indices)):
+        raise ValueError(f"Invalid Auctionator serialized parts in {market}")
+    merged = {}
+    for index in range(1, len(indices) + 1):
+        if not isinstance(encoded[index], str):
+            raise ValueError(f"Invalid Auctionator serialized part {index} in {market}")
+        part = _serialized_market_map(encoded[index], market)
+        if not merged.keys().isdisjoint(part):
+            raise ValueError(f"Duplicate Auctionator market keys across serialized parts in {market}")
+        merged.update(part)
+    return merged
+
+
 def parse_auctionator_file(path: Path, data: bytes | None = None) -> AuctionatorCapture:
     data = read_file(path) if data is None else data
     section_start = data.find(b"AUCTIONATOR_PRICE_DATABASE = {")
@@ -160,18 +194,9 @@ def parse_auctionator_file(path: Path, data: bytes | None = None) -> Auctionator
         key = raw_key.encode('latin-1').decode('utf-8')
         if key == "__dbversion":
             continue
-        if isinstance(encoded, str):
-            encoded = encoded.encode('latin-1')
-            decoder = CborDecoder(encoded)
-            decoded = _text_keys(decoder.decode())
-            if decoder.position != len(encoded):
-                raise ValueError(f"Auctionator market {key} contains trailing serialized data")
-        else:
-            decoded = encoded
-        if not isinstance(decoded, dict):
-            raise ValueError(f"Auctionator market {key} did not decode to a map")
-        if decoded.get("version") != 2:
-            raise ValueError("Only inspected Auctionator market schema 2 is supported")
+        decoded = _market_table(encoded, key)
+        if type(decoded.get("version")) is not int or decoded["version"] != 2:
+            raise ValueError(f"Only inspected Auctionator market schema 2 is supported (market {key})")
         markets[key] = decoded
     if not markets:
         raise ValueError("Auctionator file contains no serialized market databases")
@@ -244,7 +269,7 @@ class AuctionatorSavedVariablesAdapter:
         supplies=("observed minimum unit prices", "daily low range", "observed available quantity"),
         needs=("separate raw-listing source for individual auctions and stack sizes",),
         documentation_url="https://www.curseforge.com/wow/addons/auctionator",
-        notes="Reviewed Auctionator saved schema 8 and market schema 2, serialized and literal tables, including 351 regional ruleset/faction keys. Installed addon releases and populated-scan validation are distinct from schema compatibility. Bare modern realm/ruleset keys do not identify faction or region; faction-suffixed regional keys still do not identify realm or region. The addon stores aggregated prices, not raw listings.",
+        notes="Reviewed Auctionator saved schema 8 and market schema 2, including literal tables, single CBOR maps and 358 multipart CBOR saves. Supports 351 regional ruleset/faction keys. Bare modern realm/ruleset keys do not identify faction or region; faction-suffixed regional keys still do not identify realm or region. The addon stores aggregated prices, not raw listings.",
     )
 
     def import_file(self, database: Database, path: Path) -> ImportResult:

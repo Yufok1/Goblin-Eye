@@ -44,6 +44,30 @@ class AuctionatorFormatTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Unsupported Lua expression'):
             parse_auctionator_file(self.path)
 
+    def test_chunked_cbor_market_checks_schema_after_merging_parts(self):
+        def quoted(cbor):
+            return '"' + ''.join('\\%03d' % byte for byte in cbor) + '"'
+
+        item = quoted(b'\xa1\x644306\xa2\x61m\x18\x64\x61h\xa1\x641234\x18\x64')
+        version = quoted(b'\xa1\x67version\x02')
+        def save(parts):
+            self.path.write_text('AUCTIONATOR_PRICE_DATABASE = {__dbversion=8, '
+                '["PvP Horde"]={serialized=true,' + parts + '}}\nAUCTIONATOR_POSTING_HISTORY = {}')
+
+        save(f'{item}, {version}')
+        configure_market(self.db, Settings(local_ruleset='pvp', local_faction='horde'))
+        result = AuctionatorSavedVariablesAdapter().import_file(self.db, self.path)
+        self.assertEqual(result.records, 1)
+        with self.db.transaction() as c:
+            row = c.execute('SELECT item_id, scan_day, current_min_unit_copper FROM price_observations').fetchone()
+            self.assertEqual(tuple(row), (4306, 1234, 100))
+        for parts in (f'{item},version=2', f'{version},{version}', f'{version},[3]={item}',
+                      f'{version},42', quoted(b'\xa1\x67version\x03'), quoted(b'\xa0\x00')):
+            with self.subTest(parts=parts):
+                save(parts)
+                with self.assertRaises(ValueError):
+                    parse_auctionator_file(self.path)
+
     def test_normalized_realm_imports_and_unmatched_bucket_does_not_abort(self):
         configure_market(self.db, Settings(local_realm='Test Realm', local_faction='alliance'))
         capture = AuctionatorCapture(1790980000, 8, {

@@ -11,8 +11,8 @@ function options(argv) {
  const out={};
  for(let i=0;i<argv.length;i++) {
   const key=argv[i].replace(/^--/,'');
-  if(!['wow','account','agent','yes','help'].includes(key)||!argv[i].startsWith('--'))throw Error('Unknown option: '+argv[i]);
-  if(['yes','help'].includes(key))out[key]=true;
+  if(!['wow','account','agent','yes','themes','help'].includes(key)||!argv[i].startsWith('--'))throw Error('Unknown option: '+argv[i]);
+  if(['yes','themes','help'].includes(key))out[key]=true;
   else {if(!argv[i+1]||argv[i+1].startsWith('--'))throw Error('Missing value for --'+key);out[key]=argv[++i];}
  }
  return out;
@@ -105,7 +105,7 @@ function privateAgyConfig(runtimeRoot, generated, selected) {
  if(!server && !selected)return null;
  return [file,mergeConfig(AGY_CONFIG,existing,generated)];
 }
-function install(root,client,account,agent,{runtimeRoot=path.join(root,'data','runtime')}={}) {
+function install(root,client,account,agent,{runtimeRoot=path.join(root,'data','runtime'),themes=false}={}) {
  Storage.validateRoot(path.resolve(root));
  Storage.validateRoot(path.resolve(client));
  if(!isClient(client))throw Error('Select the client folder containing Wow*.exe and Interface (for example _forever_).');
@@ -148,6 +148,9 @@ function install(root,client,account,agent,{runtimeRoot=path.join(root,'data','r
   if(file==='Inbox.lua'&&fs.existsSync(target))continue;
   backupFile(target,'addon/'+file);fs.cpSync(path.join(root,'wow-ai','addon','WoWAI',file),target,{recursive:true});
  }
+ if(themes || fs.existsSync(path.join(cfg.addonDir,'GoblinEyeThemes','GoblinEyeThemes.toc'))) {
+  require('./wow-ai/bridge/theme-install').installThemes(root,cfg.addonDir);
+ }
  for(const [name,target,content] of connections) {
   backupFile(target,'chat/'+name);
   atomic(target,content);
@@ -161,7 +164,7 @@ function install(root,client,account,agent,{runtimeRoot=path.join(root,'data','r
 async function main(argv) {
  const env=Storage.activate();
  const opt=options(argv);
- if(opt.help){console.log('Setup-WoWAI.cmd [--wow "<client folder>"] [--account "<folder name>"] [--agent kilo|codex|claude|grok|agy|hermes] [--yes]\nRun interactively to select your client, account and agent. No npm install is needed.');return;}
+ if(opt.help){console.log('Setup-WoWAI.cmd [--wow "<client folder>"] [--account "<folder name>"] [--agent kilo|codex|claude|grok|agy|hermes] [--yes] [--themes]\nRun interactively to select your client, account and agent. No npm install is needed.');return;}
  if(process.platform!=='win32')throw Error('The packaged setup supports Windows.');
  const [major,minor]=process.versions.node.split('.').map(Number);
  if(major<22||(major===22&&minor<2))throw Error('Install Node.js 22.2 or newer for optional in-game chat.');
@@ -181,7 +184,7 @@ async function main(argv) {
   const agent=opt.agent||await ask('Default agent ['+fallbackAgent+']: ',fallbackAgent);
   const initialize=spawnSync('powershell.exe',['-NoLogo','-NoProfile','-ExecutionPolicy','Bypass','-File',path.join(ROOT,'Run-Goblin-Eye.ps1'),'-InitializeOnly'],{encoding:'utf8',windowsHide:true});
   if(initialize.status!==0)throw Error('Goblin Eye initialization failed: '+initialize.stdout+initialize.stderr);
-  const result=install(ROOT,client,account,agent,{runtimeRoot:env.GOBLIN_EYE_STORAGE_ROOT});console.log(result.slots);
+ const result=install(ROOT,client,account,agent,{runtimeRoot:env.GOBLIN_EYE_STORAGE_ROOT,themes:!!opt.themes});console.log(result.slots);
   console.log('Installed. Start WoW with WoW AI and its reply slots enabled, then run Start-Goblin-Eye-Chat.cmd. Open /wow-ai settings and use Check connection to verify the selected agent. Keep Start-Goblin-Eye.cmd running to import new saves.');
  }finally{ui?.close();}
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Restore the observation export for the reviewed Alts Forever 1.17.0 package.
+- Pace public AHledger item lookups and honor the provider's retry delay when rate limited.
+- Support the Alts Forever 1.16.1 numeric exporter and Auctionator 358 saves
+  that split a market's price history across multiple CBOR tables.
 - Search item stats and effect text across installed catalogs and saved item variants,
   with source-specific values and paginated results.
 - Keep the dashboard responsive during imports and share concurrent refreshes.

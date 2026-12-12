@@ -190,7 +190,7 @@ def parse_foreverguide_professions(root: Path) -> ForeverGuideProfessionDataset:
     npcs = tuple(("npc", npc_id, npc_names.get(npc_id), json.dumps(attributes, ensure_ascii=False),
                   f"ProfessionData.lua#profession-npc/{npc_id}") for npc_id, attributes in npc_attributes.items())
     hashes = {name: hashlib.sha256(body).hexdigest() for name, body in sorted(files.items())}
-    fingerprint = hashlib.sha256(json.dumps({name: hashes[name] for name in ("ProfessionData.lua", "Professions.lua", "Auction.lua")},
+    fingerprint = hashlib.sha256(json.dumps({name: hashes[name] for name in ("ForeverGuide.toc", "ProfessionData.lua", "Professions.lua", "Auction.lua")},
                                            sort_keys=True).encode()).hexdigest()
     return ForeverGuideProfessionDataset(root, version.group(1).strip(), build.group(1), fingerprint, files,
                                           tuple(recipes), tuple(items), npcs, tuple(vendor_edges), unkeyed_recipe_count)

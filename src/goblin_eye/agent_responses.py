@@ -136,6 +136,10 @@ def prepare_response(name, value, detail='compact'):
                 instance_notes.add(item.pop('instance_stats_note'))
         if instance_notes:
             value['equipment_interpretation'] = sorted(instance_notes)
+        if detail == 'full' and size(with_money(value)) > MAX_RESPONSE_BYTES - 1500:
+            detail = 'compact'
+            value.update(requested_detail='full', response_limited=True,
+                detail_help='Full snapshot exceeds the agent budget. This response retains the requested talent page and snapshot coverage. Use focused equipment, inventory and quest tools or GET /api/characters/{snapshot_id} for full detail.')
         if detail=='compact':
             counts={}
             for item in value.get('items',[]):
@@ -199,6 +203,8 @@ def prepare_response(name, value, detail='compact'):
     if name in ('search_world_entities','search_acquisition_sources','get_item_acquisition','get_research_datasets','search_evidence','get_item_variants','get_character_quests','get_character_active_quests','get_character_inventory','get_character_equipment'):
         value = discovery_page(value, detail)
     if name in ('get_mob_valuation', 'search_mob_valuations', 'search_killable_mob_values', 'search_items_by_stat', 'search_items_by_effect', 'list_item_stats'):
+        value = discovery_page(value, 'full')
+    if name == 'list_market_scans':
         value = discovery_page(value, 'full')
     if name=='get_item_research' and detail=='full' and size(value)>MAX_RESPONSE_BYTES-1500:
         value=item_summary(value)

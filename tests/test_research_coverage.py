@@ -26,7 +26,7 @@ def export_contract_fixture(addon, version='0.10.0'):
              'Gear.lua': 'function ns.ScanGear(c) end',
              'Scanner.lua': 'function ns.ScanContainers(bags, out, layout) end',
              'Upgrades.lua': 'function ns.ItemScore(link, role) end'}
-    if version in ('1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0'):
+    if version in ('1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0', '1.16.1'):
         files['Scanner.lua'] = 'function ns.ScanContainers(bags, out, layout, links) end'
     for name, text in files.items():
         (addon/name).write_text(text)
@@ -136,6 +136,26 @@ class CoverageTests(unittest.TestCase):
         self.char['goblinEyeCharacter']['stats']['shadow_damage']=True
         with self.assertRaises(ValueError): self.import_save()
         self.assertEqual(CharacterStore(self.db).get(self.snapshot_id())['character_stats']['stats']['shadow_damage'],43)
+
+    def test_oversized_full_snapshot_preserves_talent_page_and_followups(self):
+        self.capture_sheet(); self.import_save()
+        raw = CharacterStore(self.db).get(self.snapshot_id(), talent_limit=2, talent_offset=2)
+        raw['character']['bags'] = {str(item_id): 1 for item_id in range(1, 6000)}
+        result = prepare_response('get_character_snapshot', raw, 'full')
+        self.assertEqual(result['requested_detail'], 'full')
+        self.assertTrue(result['response_limited'])
+        self.assertEqual([r['nodeID'] for r in result['character_stats']['talents']['records']], [3, 4])
+        self.assertEqual(result['character_stats']['talents']['next_offset'], 4)
+        self.assertIn('get_character_inventory', result['inventory_summary']['follow_up'])
+        self.assertLessEqual(size(result), 32000)
+
+    def test_oversized_scan_page_advances_by_the_returned_count(self):
+        records = [{'id': index, 'notes': 'scan metadata ' * 50} for index in range(100)]
+        page = prepare_response('list_market_scans', {'records': records, 'total': 110, 'limit': 100, 'offset': 10})
+        self.assertTrue(page['response_limited'])
+        self.assertEqual(page['next_offset'], 10 + len(page['records']))
+        self.assertEqual(page['total'], 110)
+        self.assertLessEqual(size(page), 32000)
 
     def test_observed_item_metadata_survives_import_and_compact_snapshot(self):
         self.capture_sheet()
@@ -320,7 +340,7 @@ class CoverageTests(unittest.TestCase):
         self.assertNotIn('GoblinEyeExport.lua',(addon/'AltsForever.toc').read_text())
 
     def test_reviewed_alts_releases_install_into_both_manifests(self):
-        for version in ('0.13.0', '0.16.0', '1.0.1', '1.7.0', '1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0'):
+        for version in ('0.13.0', '0.16.0', '1.0.1', '1.7.0', '1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0', '1.16.1'):
             with self.subTest(version=version):
                 addon=self.path/version; addon.mkdir()
                 manifest=export_contract_fixture(addon, version)
@@ -355,12 +375,12 @@ class CoverageTests(unittest.TestCase):
         from goblin_eye.ingestion import item_export_setup as setup
         addon = self.path/'AltsForever'
         addon.mkdir()
-        original = export_contract_fixture(addon, '1.16.0')
+        original = export_contract_fixture(addon, '1.16.1')
         toc = addon/'AltsForever.toc'
         reviewed = setup._package_digest(addon, {toc:original})
-        newer = original.replace('1.16.0', '1.16.1')
+        newer = original.replace('1.16.1', '99.0.0')
         toc.write_text(newer)
-        with patch.object(setup, 'REVIEWED_LINKED_PACKAGE', reviewed):
+        with patch.object(setup, 'REVIEWED_LINKED_PACKAGES', {reviewed}):
             helper = ROOT/'integrations/alts-forever/GoblinEyeExport.lua'
             self.assertTrue(install_item_export(addon, helper, self.path/'backups'))
             self.assertFalse(install_item_export(addon, helper, self.path/'backups'))

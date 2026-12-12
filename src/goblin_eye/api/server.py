@@ -348,7 +348,7 @@ def prepare_alts_export(database: Database, settings: Settings) -> None:
                     c.execute('''INSERT INTO sources(source_key,name,source_type,trust_rank,last_success_at,notes)
                         VALUES ('local-alts-forever-export','Alts numeric export setup','local_configuration',1,?,?)
                         ON CONFLICT(source_key) DO UPDATE SET last_error=NULL,last_success_at=excluded.last_success_at,notes=excluded.notes''',
-                        (datetime.now(timezone.utc).isoformat(),'Owned export installed in '+str(len(exports))+' inspected Alts installations. Restart WoW after first setup; save with /reload. Installation success is not proof of captured item stats.'))
+                        (datetime.now(timezone.utc).isoformat(),'Owned export installed in '+str(len(exports))+' inspected Alts installations. Use /reload to load the exporter, then /reload again or log out to save the capture. Check the latest character preflight for coverage.'))
         except (OSError,ValueError) as error:
             import logging
             logging.warning('Alts Forever numeric export setup failed: %s',error)

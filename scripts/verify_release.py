@@ -225,6 +225,12 @@ def verify_chat_installation(root: Path) -> dict:
     (client / "Interface").mkdir(parents=True)
     (client / "WTF/Account/TEST_ACCOUNT").mkdir(parents=True)
     (client / "WowB.exe").write_text("mock client, never executed", encoding="ascii")
+    mock_profile = root.parent / "Mock Agent Profile"
+    mock_profile.mkdir()
+    setup_env = os.environ.copy()
+    for key in ("HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME",
+                "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
+        setup_env[f"GOBLIN_EYE_HOST_{key}"] = str(mock_profile)
     # Keep the mock small; the slot-pool algorithm has its own full tests.
     example = root / "wow-ai/bridge/config.example.json"
     config = json.loads(example.read_text())
@@ -234,7 +240,7 @@ def verify_chat_installation(root: Path) -> dict:
     def setup(package: Path) -> None:
         result = subprocess.run([node, str(package / "Setup-WoWAI.js"), "--wow", str(client),
                                  "--account", "TEST_ACCOUNT", "--agent", "codex", "--yes"],
-                                cwd=package, capture_output=True, text=True, timeout=180)
+                                cwd=package, env=setup_env, capture_output=True, text=True, timeout=180)
         if result.returncode:
             fail(f"optional chat setup failed: {result.stdout}{result.stderr}")
         cfg = json.loads((package / "wow-ai/bridge/config.json").read_text())

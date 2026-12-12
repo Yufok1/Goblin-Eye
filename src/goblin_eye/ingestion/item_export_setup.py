@@ -11,11 +11,15 @@ from .discovery import discover_addon_paths
 # the extension preserves. Its dispatcher safely ignores unsupported events.
 # 1.8.0 retains DB v2 and adds a fourth ScanContainers argument for retained
 # variant links. The owned wrapper must forward it to preserve addon behavior.
-# Reviewed releases through 1.16.0 retain DB v2, the four-argument container
-# scanner, the gear changed flag and the score/event-dispatch contracts.
-LINKED_CONTAINER_VERSIONS = frozenset(('1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0'))
+# Reviewed releases retain DB v2, the four-argument container scanner, the
+# gear changed flag and the score/event-dispatch contracts.
+LINKED_CONTAINER_VERSIONS = frozenset(('1.8.0', '1.9.1', '1.13.0', '1.13.1', '1.14.3', '1.15.0', '1.16.0', '1.16.1'))
 REVIEWED_ALTS_VERSIONS = frozenset(('0.10.0', '0.13.0', '0.16.0', '1.0.1', '1.7.0')) | LINKED_CONTAINER_VERSIONS
-REVIEWED_LINKED_PACKAGE = '8c917744b8778668cf337c4584fa0dcb058d9bee49b511fbf8b650c5deef0358'  # 1.16.0
+REVIEWED_LINKED_PACKAGES = frozenset((
+    '8c917744b8778668cf337c4584fa0dcb058d9bee49b511fbf8b650c5deef0358',  # 1.16.0
+    '1bc349ea03d832307ee61c909fd02fb0c85e6d7028a5bdd0dbac66c310bb9469',  # 1.16.1
+    'd8a53c7bdb295a954ec55817fc449a9039d385cfa82d6bb37b7cd311cf4c0323',  # 1.17.0
+))
 
 
 def _package_digest(addon, tocs):
@@ -58,7 +62,7 @@ def validate_item_export_contract(addon: Path):
     if len(versions) != 1:
         raise ValueError(f'Alts Forever manifest versions disagree ({", ".join(sorted(versions))}); export extension not installed')
     version = versions.pop()
-    if version not in REVIEWED_ALTS_VERSIONS and _package_digest(addon, tocs) != REVIEWED_LINKED_PACKAGE:
+    if version not in REVIEWED_ALTS_VERSIONS and _package_digest(addon, tocs) not in REVIEWED_LINKED_PACKAGES:
         raise ValueError(f'Unreviewed Alts Forever version {version} with changed addon code or manifest; export extension not installed')
     containers = (r'^function ns\.ScanContainers\(\s*bags\s*,\s*out\s*,\s*layout\s*,\s*links\s*\)'
                   if version in LINKED_CONTAINER_VERSIONS or version not in REVIEWED_ALTS_VERSIONS

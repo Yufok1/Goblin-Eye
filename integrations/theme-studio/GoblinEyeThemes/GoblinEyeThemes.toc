@@ -1,0 +1,10 @@
+## Interface: 16001
+## Title: Goblin Eye Theme Studio
+## Notes: Restyles WoW's windows. Edit by hand with /getheme, or ask Goblin Eye's AI chat for a theme.
+## Version: 0.2.0
+## AllowLoadGameType: forever
+## SavedVariables: GoblinEyeThemesDB
+Published.lua
+Schema.lua
+Theme.lua
+Studio.lua

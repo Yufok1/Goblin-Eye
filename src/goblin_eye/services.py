@@ -369,15 +369,18 @@ class ResearchService:
     def documents(self, source_key: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
         integer(limit, "limit", 1, 500)
         if source_key is not None: text(source_key, "source_key")
-        clause = "WHERE s.source_key=?" if source_key else ""
+        clause = "WHERE source_id=(SELECT id FROM sources WHERE source_key=?)" if source_key else ""
         parameters: list[Any] = [source_key] if source_key else []
         parameters.append(limit)
         with self.database.transaction() as connection:
             rows = connection.execute(
-                f"""SELECT sd.id, s.source_key, sd.url, sd.retrieved_at, sd.content_type,
+                f"""WITH latest AS MATERIALIZED (
+                    SELECT id FROM source_documents {clause}
+                    ORDER BY retrieved_at DESC, id DESC LIMIT ?
+                ) SELECT sd.id, s.source_key, sd.url, sd.retrieved_at, sd.content_type,
                 sd.cache_control, sd.sha256, LENGTH(sd.body) byte_count
-                FROM source_documents sd JOIN sources s ON s.id=sd.source_id {clause}
-                ORDER BY sd.retrieved_at DESC, sd.id DESC LIMIT ?""", parameters
+                FROM latest JOIN source_documents sd ON sd.id=latest.id JOIN sources s ON s.id=sd.source_id
+                ORDER BY sd.retrieved_at DESC, sd.id DESC""", parameters
             ).fetchall()
         return [dict(row) for row in rows]
 
@@ -409,16 +412,24 @@ class ResearchService:
             return []
         matches = []
         with self.database.transaction() as connection:
-            cursor = connection.execute("""SELECT sd.id, s.source_key, sd.url, sd.retrieved_at, sd.content_type,
-                sd.sha256, sd.body FROM source_documents sd JOIN sources s ON s.id=sd.source_id
-                WHERE (? IS NULL OR s.source_key=?)
-                ORDER BY s.trust_rank, sd.retrieved_at DESC, sd.id DESC""", (source_key, source_key))
+            order = "s.trust_rank, sd.retrieved_at DESC, sd.id DESC"
+            parameters = ()
+            clause = ""
+            if source_key is not None:
+                order = "sd.retrieved_at DESC, sd.id DESC"
+                clause = "WHERE sd.source_id=(SELECT id FROM sources WHERE source_key=?)"
+                parameters = (source_key,)
+            cursor = connection.execute(f"""SELECT sd.id, s.source_key, sd.url, sd.retrieved_at, sd.content_type,
+                sd.sha256 FROM source_documents sd JOIN sources s ON s.id=sd.source_id
+                {clause} ORDER BY {order}""", parameters)
             for row in cursor:
-                body = bytes(row["body"]).decode("utf-8", errors="replace")
+                # Sort the metadata without copying whole cached addon files into SQLite's sorter.
+                blob = connection.execute("SELECT body FROM source_documents WHERE id=?", (row['id'],)).fetchone()[0]
+                body = bytes(blob).decode("utf-8", errors="replace")
                 position = body.casefold().find(needle)
                 if position < 0:
                     continue
-                value = {key: row[key] for key in row.keys() if key != "body"}
+                value = dict(row)
                 value["excerpt"] = body[max(0, position - 240):position + len(needle) + 240]
                 matches.append(value)
                 if len(matches) >= limit:

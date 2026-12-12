@@ -1,0 +1,33 @@
+{
+  "interface": {
+    "capabilities": [
+      "Interactive"
+    ],
+    "category": "Productivity",
+    "defaultPrompt": [
+      "Explore the hidden possibilities within this idea or system: ",
+      "Turn this subject into a recursive discovery prompt: ",
+      "Re-examine our last conclusion. What have we overlooked?"
+    ],
+    "developerName": "Jeff Towers",
+    "displayName": "Recursive Discovery",
+    "longDescription": "Explore the internal structure and relationships of any idea, system, or problem. Generate precise follow-up prompts, challenge assumptions, compare competing hypotheses, and recursively build on useful findings without treating speculation as fact.",
+    "shortDescription": "Explore hidden possibilities"
+  },
+  "name": "recursive-discovery",
+  "version": "0.6.0",
+  "description": "A reusable prompting method for discovering meaningful relationships, possibilities, and alternative explanations within any topic or system.",
+  "author": {
+    "name": "Jeff Towers",
+    "email": "pooperd1@gmail.com"
+  },
+  "keywords": [
+    "reasoning",
+    "discovery",
+    "prompts",
+    "relationships",
+    "critical-thinking",
+    "recursion"
+  ],
+  "skills": "./skills"
+}

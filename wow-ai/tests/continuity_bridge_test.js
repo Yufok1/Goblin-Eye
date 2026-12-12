@@ -39,7 +39,7 @@ function fixture(t,{agent='codex',resumed=true,state,transcripts,model=''}={}){
     child.close=code=>{if(!child.closed){child.closed=true;child.emit('close',code);}};
     children.push(child);return child;
   };
-  const context={fs:fakeFs,path,P,Models,Research,Continuity:C,
+  const context={fs:fakeFs,path,P,Models,Research,Continuity:C,Themes:require('../bridge/theme-studio'),
     A:{...A,validateProject:cwd=>require('../bridge/runtime-storage').validateRoot(cwd),resolveCommand:()=>({file:'fixture-cli',args:[],found:true})},
     cfg,DEFAULT_AGENT:agent,TMP_DIR:'D:\\fixture\\tmp',HERE:'D:\\fixture',MAP_DIR:'D:\\fixture\\maps',
     state:JSON.parse(JSON.stringify(savedState)),transcripts:JSON.parse(JSON.stringify(transcripts||history())),

@@ -32,6 +32,7 @@ const { spawn } = require('child_process');
 const P = require('./protocol'); // the pure protocol code, unit-tested in tests/bridge_test.js
 const A = require('./agents');   // how each agent is launched and read, unit-tested in tests/agents_test.js
 const Continuity = require('./continuity');
+const Themes = require('./theme-studio');
 
 const HERE = __dirname;
 const CONFIG_FILE = path.join(HERE, 'config.json');
@@ -703,8 +704,11 @@ function runJob(job) {
 
   // Bind identity to this request, never a different chat's cached hello.
   const ctx = cfg.gameContext === false ? '' : String(job.ctx || '');
-  const system = P.systemPrompt(ctx, primer());
-  const systemShort = P.systemPrompt(ctx, '');
+  const designing = /\b(themes?|skin|interface|ui|hud|layout|glow|spellbook|fonts?|menus?|bags|design|edit mode)\b/i.test(job.text)
+    || job.conversationContext?.recent_messages?.slice(-4).some(m => /Theme revision \d+ published/.test(m.text));
+  const themeGuide = Themes.guidance(cfg, designing);
+  const system = P.systemPrompt(ctx, primer()) + themeGuide;
+  const systemShort = P.systemPrompt(ctx, '') + themeGuide;
   const promptFile = path.join(TMP_DIR, `prompt-${job.id}-${Date.now().toString(36)}.txt`);
   const diagnosticFile = agentId === 'agy' ? promptFile + '.agy.log' : null;
   const input = agent.input({ prompt: job.text, conversation, system, systemShort, resume, cfg: acfg });
@@ -915,7 +919,8 @@ function runJob(job) {
     }
     // Map marks count whatever the outcome: the tools already reported them.
     const mapped = takeMapCommands(job, result ? result.text : '');
-    if (result) result.text = mapped.text;
+    if (result) result.text = !timedOut && !result.error && code === 0
+      ? Themes.consume(cfg, mapped.text) : mapped.text;
     if (mapped.note) notes.push(mapped.note);
     const extra = notes.length ? `\n\n[bridge] ${notes.join('\n\n[bridge] ')}` : '';
     if (result && !result.error) {

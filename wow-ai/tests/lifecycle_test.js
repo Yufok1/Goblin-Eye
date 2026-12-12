@@ -1,7 +1,9 @@
 'use strict';
 const test=require('node:test'),assert=require('node:assert/strict');
 const fs=require('fs'),path=require('path');
-const {spawn,spawnSync,execFileSync}=require('child_process');
+const {spawn,execFileSync}=require('child_process');
+const {fixtureRuntime}=require('./bridge-fixture');
+const {killTree}=require('../bridge/agents');
 const P=require('../bridge/protocol');
 const pause=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 async function until(check,label){
@@ -14,6 +16,8 @@ function fixture(t,parallel=1,delay=60000){
  const base=path.join(__dirname,'tmp');fs.mkdirSync(base,{recursive:true});
  const root=fs.mkdtempSync(path.join(base,'lifecycle-')),bridge=path.join(__dirname,'..','bridge');
  for(const name of fs.readdirSync(bridge))if(/\.(js|ps1|py)$/.test(name))fs.copyFileSync(path.join(bridge,name),path.join(root,name));
+ fs.copyFileSync(path.join(bridge,'../../runtime-storage.json'),path.join(root,'runtime-storage.json'));
+ const env=fixtureRuntime(root);
  const cfg=JSON.parse(fs.readFileSync(path.join(bridge,'config.example.json'),'utf8'));
  cfg.addonDir=path.join(root,'addons');cfg.inboxFile=path.join(cfg.addonDir,'WoWAI','Inbox.lua');cfg.savedVariablesFile=path.join(root,'save.lua');
  cfg.defaultCwd=root;cfg.agent='codex';cfg.capture.enabled=false;cfg.slots=3;cfg.actMax=3;cfg.presenceMax=3;cfg.primerFile='';cfg.pollMs=50;cfg.maxParallel=parallel;
@@ -32,10 +36,10 @@ function fixture(t,parallel=1,delay=60000){
  });`);
  fs.mkdirSync(path.dirname(cfg.inboxFile),{recursive:true});fs.writeFileSync(path.join(path.dirname(cfg.inboxFile),'WoWAI.toc'),'## Interface: 16001\n');
  fs.writeFileSync(path.join(root,'config.json'),JSON.stringify(cfg));fs.writeFileSync(cfg.savedVariablesFile,'WoWAIDB = {}');
- execFileSync(process.execPath,[path.join(root,'install-slots.js')],{cwd:root,windowsHide:true});
+ execFileSync(process.execPath,[path.join(root,'install-slots.js')],{cwd:root,env,windowsHide:true});
  const children=[];
  function kill(child){if(child.exitCode!==null||child.signalCode!==null)return;
-  if(process.platform==='win32')spawnSync('taskkill',['/pid',String(child.pid),'/T','/F'],{windowsHide:true,stdio:'ignore'});
+  if(process.platform==='win32')killTree(child);
   else {
    try{process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}
    // Agent runs have their own process groups. A simulated PC power cut stops
@@ -53,9 +57,12 @@ function fixture(t,parallel=1,delay=60000){
  };
  async function start(){
   const presence=state().presence;
-  const child=spawn(process.execPath,[path.join(root,'bridge.js')],{cwd:root,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']});children.push(child);
+  const child=spawn(process.execPath,[path.join(root,'bridge.js')],{cwd:root,env,windowsHide:true,detached:process.platform!=='win32',stdio:['ignore','pipe','pipe']});children.push(child);
   let errors='';child.stderr.on('data',d=>{errors+=d;fs.appendFileSync(path.join(root,'stderr.log'),d);});child.stdout.resume();
-  await until(()=>state().presence!==undefined&&state().presence!==presence,'bridge startup '+errors);return child;
+  await until(()=>{
+   if(child.exitCode!==null||child.signalCode!==null)throw Error('Bridge exited during fixture startup: '+errors);
+   return state().presence!==undefined&&state().presence!==presence;
+  },'bridge startup');return child;
  }
  return {root,cfg,state,starts,inbox,send,start,kill};
 }

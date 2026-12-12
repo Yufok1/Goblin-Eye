@@ -31,6 +31,11 @@ class SystemFixTests(unittest.TestCase):
         basis = {r['item_id']: r['evidence_basis'] for r in page['records']}
         self.assertEqual(basis[201], 'classic_baseline')
         self.assertEqual(basis[202], 'forever_community')
+        for tool in ('get_item_acquisition', 'search_acquisition_sources'):
+            filtered = self.server._call(tool, {'item_id': 201, 'entity_type': 'npc', 'entity_id': 101})
+            self.assertEqual([r['evidence_basis'] for r in filtered['records']], ['classic_baseline'])
+        typed = self.server._call('search_acquisition_sources', {'dungeon': 'Test Dungeon', 'entity_type': 'npc'})
+        self.assertEqual({r['item_id'] for r in typed['records']}, {201, 202})
         self.assertEqual(self.server._call('search_acquisition_sources', {'method': 'quest_reward', 'max_level': 22})['total'], 0)
         unknown = ItemGraph(self.db).search_items('203')['items']
         self.assertEqual(unknown, [{'item_id': 203, 'name': None}])

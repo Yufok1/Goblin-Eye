@@ -38,6 +38,8 @@ It backs up replaced local configuration/addon files under `wow-ai/backups`.
 It does not install the CurseForge data addons or modify global client accounts.
 Your realm, faction, region and ruleset remain the dashboard's market settings.
 
+For AI-directed window artwork and named HUD layout copies, see [Theme Studio](THEME_STUDIO.md).
+
 ## Chat controls
 
 Type `/wow-ai` or `/wowai` to open chat. `/wowai mini` shows the draggable

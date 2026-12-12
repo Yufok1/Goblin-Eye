@@ -155,7 +155,8 @@ class ResearchQueries:
                     entity_id=None, entity_type=None, area_id=None,dungeon=None):
         integer(limit, 'limit', 1, 500); integer(offset, 'offset')
         where, args = world_filters(query, None, min_level, max_level, ui_map_id, rank, zone, area_id,dungeon,self.database,'a')
-        if entity_type=="npc" or (entity_id is not None and item_id is None):
+        # Preserve the Forever drop view for unqualified entity lookups.
+        if entity_id is not None and item_id is None and entity_type is None and method is None:
             where.append("(a.entity_type!='npc' OR (a.evidence_basis='forever_community' AND a.method='forever_drop'))")
         if entity_id is not None:
             integer(entity_id, 'entity_id', 1); where.append('a.entity_id=?'); args.append(entity_id)

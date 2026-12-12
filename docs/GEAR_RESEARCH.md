@@ -14,15 +14,16 @@ Forever interface and scanner contracts first. Original files are backed up
 under `data/addon-backups`. Setup errors appear in source health. No additional
 addon, external catalog, or model download is required.
 
-Reviewed Alts releases are 0.10.0, 0.13.0, 0.16.0, 1.0.1, 1.7.0, 1.8.0, 1.9.1, 1.13.0, 1.13.1, 1.14.3, 1.15.0 and 1.16.0.
+Reviewed Alts releases are 0.10.0, 0.13.0, 0.16.0, 1.0.1, 1.7.0, 1.8.0, 1.9.1, 1.13.0, 1.13.1, 1.14.3, 1.15.0, 1.16.0, 1.16.1 and 1.17.0.
 The container wrapper forwards the variant-links argument in reviewed releases that use it. Setup also checks the
 saved schema, scanner signatures and both manifests before writing files;
-a new release with identical Lua, XML and manifest contents to the reviewed 1.16.0 package can reuse that review. The comparison ignores the manifest version and Goblin Eye’s own export entry. Changed code in a new release requires review.
+a new release with identical Lua, XML and manifest contents to a reviewed 1.16.x or 1.17.0 package can reuse that review. The comparison ignores the manifest version and Goblin Eye’s own export entry. The 1.17.0 review applies to the inspected package fingerprint. Changed code in a new release requires review.
 
-The changed manifest is discovered on the next normal WoW launch. Equipped
+After setup, use `/reload` on the character to load the changed manifest, or
+log in normally on the next WoW launch. Equipped
 and bag items are captured automatically during Alts' normal scans; hovering
 each item, opening its tooltip, or issuing a manual rescan is not required.
-WoW persists SavedVariables on logout or `/reload`; those ordinary saves
+Once the gear scan finishes, WoW persists SavedVariables on logout or the next `/reload`; those ordinary saves
 import automatically while the dashboard runs. CurseForge may replace the TOC
 on an update; the next dashboard startup checks and restores the extension.
 If Alts' scanner contract changes, setup refuses the patch until reviewed.

@@ -77,7 +77,9 @@ FORBIDDEN_NAMES = {".mcp.json", ".mcp.jsonc", ".codex", ".claude", "config.json"
                    "kilo.json", "state.json", "transcripts.json", "speech-settings.json",
                    "neural-voice.json", "bridge.lock"}
 # These existing, project-owned UI textures are binary, not source text.
-OWNED_MEDIA = {"wow-ai/addon/WoWAI/Media/GoblinEye.png", "wow-ai/addon/WoWAI/Media/GoblinEye.tga"}
+THEME_MEDIA = {f"integrations/theme-studio/GoblinEyeThemes/Art/{name}.tga"
+               for name in ("vellum", "hammered_iron", "cut_crystal", "orbital_seal", "starfield")}
+OWNED_MEDIA = {"wow-ai/addon/WoWAI/Media/GoblinEye.png", "wow-ai/addon/WoWAI/Media/GoblinEye.tga"} | THEME_MEDIA
 # A fixed DOS timestamp keeps the archive byte-identical across runs.
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 
@@ -121,7 +123,13 @@ def collect() -> dict[str, bytes]:
             if tree != VENDORED_ROOT and (path.suffix.lower() in EXCLUDED_SUFFIXES or path.name.endswith(".egg-info")):
                 continue
             files[relative.as_posix()] = path.read_bytes()
-    missing = [name for name in REQUIRED_FILES if name not in files]
+    missing = [name for name in (*REQUIRED_FILES, *sorted(THEME_MEDIA),
+                                  'integrations/theme-studio/GoblinEyeThemes/Theme.lua',
+                                  'integrations/theme-studio/GoblinEyeThemes/Schema.lua',
+                                  'integrations/theme-studio/GoblinEyeThemes/Studio.lua',
+                                  'integrations/theme-studio/GoblinEyeThemes/Published.lua',
+                                  'integrations/theme-studio/GoblinEyeThemes/GoblinEyeThemes.toc',
+                                  'wow-ai/bridge/theme-mcp.js') if name not in files]
     if missing:
         raise SystemExit(f"Required release file missing: {missing}")
     return files
