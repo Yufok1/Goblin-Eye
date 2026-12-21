@@ -63,6 +63,52 @@ class CoverageTests(unittest.TestCase):
 
     def snapshot_id(self): return CharacterStore(self.db).list()['characters'][0]['snapshot_id']
 
+    def test_export_diagnostics_restart_retry_gaps_and_private_fields(self):
+        from goblin_eye import diagnostics
+        from goblin_eye.ingestion.alts_forever import AltsForeverWatcher
+        logs=self.path/'logs'
+        diagnostics.start(logs)
+        self.addCleanup(diagnostics.stop)
+        watcher=AltsForeverWatcher(self.db,(str(self.save),))
+        watcher.scan_once()
+        self.save.write_text('bad data')
+        with self.assertLogs(level='ERROR'):
+            watcher.scan_once()
+        self.capture_sheet()
+        self.char['goblinEyeSave']={'savedAt':self.char['updated'],'gear':True,'sheet':True,
+            'diagnostics':{'item_retry':3,'item_recovered':1,'sheet_ok':True,'private_text':'hidden','secret':99}}
+        self.record['tooltip']={}
+        self.save.write_text('AltsForeverDB='+lua(self.root),encoding='utf-8')
+        self.assertEqual(watcher.scan_once()[0].snapshots,1)
+        diagnostics.start(logs)
+        self.assertEqual(AltsForeverWatcher(self.db,(str(self.save),)).scan_once()[0].snapshots,0)
+        raw=(logs/'diagnostics.jsonl').read_text()
+        rows=[json.loads(line) for line in raw.splitlines()]
+        events=[r['event'] for r in rows]
+        for key in ('save_missing','save_returned','save_import_failed','capture_imported','capture_checked'):
+            self.assertIn(key,events)
+        self.assertTrue(any(r.get('recovered') for r in rows))
+        self.assertEqual(events.count('exporter_session'),1)
+        self.assertEqual(next(r['counters'] for r in rows if 'counters' in r),{'item_retry':3,'item_recovered':1})
+        self.assertTrue(any(r.get('missing_saved_tooltips')==[7] for r in rows))
+        for text in ('Exact Name','hidden','secret','private_text',self.key,str(self.path.name)):
+            self.assertNotIn(text,raw)
+
+    def test_diagnostic_rotation_and_failure_isolation(self):
+        from goblin_eye import diagnostics
+        logs=self.path/'logs'
+        diagnostics.start(logs,max_bytes=200,backups=2)
+        self.addCleanup(diagnostics.stop)
+        for n in range(30):
+            diagnostics.event('test_event', number=n)
+        self.assertEqual(len(list(logs.glob('diagnostics.jsonl*'))),3)
+        for file in logs.iterdir():
+            for line in file.read_text().splitlines():
+                self.assertIn('at',json.loads(line))
+        with self.assertLogs(level='ERROR'):
+            diagnostics.start(self.path/'test.db')
+        self.assertEqual(self.import_save().snapshots,1)
+
     def test_equipped_average_retains_fractional_item_level(self):
         self.char['ilvl'] = 38.75
         self.import_save()
@@ -113,6 +159,70 @@ class CoverageTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT count(*) FROM character_snapshots').fetchone()[0],1)
             self.assertEqual(c.execute('SELECT count(*) FROM item_instance_facts').fetchone()[0],1)
 
+    def test_outfit_mismatch_same_second_same_id_invalidates_all_export_coverage(self):
+        self.capture_sheet()
+        self.char['gear'][7]=self.link.replace(':254:',':333:')
+        self.import_save()
+        snapshot=self.snapshot_id()
+        snap=self.server._call('get_character_snapshot',{'snapshot_id':snapshot})
+        self.assertEqual(snap['export_freshness']['mismatched_slots'],[7])
+        self.assertIn('gear_export_mismatch',snap['research_preflight']['blocking_reasons'])
+        self.assertEqual(snap['items'][0]['enchant_id'],333)
+        self.assertEqual(snap['equipment_slots'][16]['status'],'not_recorded')
+        self.assertTrue(all('captured_at' not in s for s in snap['equipment_slots']))
+        self.assertIsNone(snap['game_build'])
+        self.assertEqual(snap['character_stats']['game_build'],'70170')
+        self.assertIn('export_warning',CharacterStore(self.db).list()['characters'][0])
+        page=self.server._call('get_character_equipment',{'snapshot_id':snapshot})
+        self.assertEqual(page['export_freshness']['gear'],'mismatch')
+
+    def test_exporter_disabled_unchanged_links_then_repaired(self):
+        self.capture_sheet()
+        old=self.char['updated']
+        self.char['goblinEyeSave']={'savedAt':old,'gear':True,'sheet':True}
+        self.char['updated']+=1
+        self.import_save()
+        stale=self.snapshot_id()
+        snap=CharacterStore(self.db).get(stale)
+        self.assertEqual(snap['export_freshness']['sheet'],'stale')
+        self.assertEqual(snap['research_preflight']['audit_readiness'],'blocked')
+        self.assertNotIn('instance_stats',snap['items'][0])
+        self.char['goblinEyeSave'].update(savedAt=self.char['updated'], gear=False)
+        self.import_save()
+        self.assertEqual(CharacterStore(self.db).get(self.snapshot_id())['export_freshness']['gear'],'unconfirmed')
+        self.char['goblinEyeSave']['gear']=True
+        self.char['goblinEyeCharacter']['capturedAt']=self.char['updated']
+        self.char['goblinEyeGear']['capturedAt']=self.char['updated']
+        self.import_save()
+        fresh=CharacterStore(self.db).get(self.snapshot_id())
+        self.assertEqual(fresh['research_preflight']['audit_readiness'],'ready_for_source_qualified_comparison')
+        self.assertNotIn('export_warning',fresh)
+        self.assertEqual(fresh['equipment_slots'][16]['status'],'recorded_empty')
+        self.assertEqual(CharacterStore(self.db).get(stale)['export_freshness']['sheet'],'stale')
+        self.char['goblinEyeSave']['gear']=1
+        with self.assertRaisesRegex(ValueError,'save markers'): self.import_save()
+
+    def test_legacy_export_lag_uses_base_time_only(self):
+        self.capture_sheet()
+        self.char['goblinEyeQuests']['capturedAt']+=200000
+        self.char['bankAt']=self.char['updated']+200000
+        self.import_save()
+        self.assertNotIn('export_warning',CharacterStore(self.db).get(self.snapshot_id()))
+        self.char['updated']+=3600
+        self.import_save()
+        snap=CharacterStore(self.db).get(self.snapshot_id())
+        self.assertEqual(snap['character_stats']['freshness'],'unconfirmed')
+        self.assertEqual(snap['research_preflight']['audit_readiness'],'blocked')
+
+    def test_equipment_page_compacts_large_tooltips_and_advances(self):
+        record={'instance_stats':{'stats':{'intellect':7},'tooltip':['x'*40000],'stats_raw':{}},
+                'item_link':self.link,'details':'x'*2100}
+        page=prepare_response('get_character_equipment',{'records':[dict(record,slot_id=i) for i in range(1,20)],
+            'total':19,'offset':0,'limit':19})
+        self.assertTrue(page['records'][0]['instance_stats']['tooltip_available'])
+        self.assertEqual(page['next_offset'],len(page['records']))
+        self.assertLess(size(page),32000)
+
     def capture_sheet(self):
         self.char['goblinEyeCharacter']={'version':1,'capturedAt':1791371090,'build':'70170','locale':'enUS',
             'race':'Orc','realm':'Fixture Realm','stats':{'max_health':900,'max_mana':1200,'strength':25,
@@ -136,6 +246,16 @@ class CoverageTests(unittest.TestCase):
         self.char['goblinEyeCharacter']['stats']['shadow_damage']=True
         with self.assertRaises(ValueError): self.import_save()
         self.assertEqual(CharacterStore(self.db).get(self.snapshot_id())['character_stats']['stats']['shadow_damage'],43)
+
+    def test_character_summary_keeps_recipe_skill_and_distinguishes_missing_coverage(self):
+        self.char.update(profs={'Trade':25,'Other':10},recipesAt={'Trade':22},
+                         recipes={'Trade':{'First':0,'Second':1}})
+        self.import_save()
+        snap=self.server._call('get_character_snapshot',{'snapshot_id':self.snapshot_id()})
+        recipes=snap['coverage']['recipes']
+        self.assertEqual(recipes['by_profession'],{'Trade':{'saved_recipe_count':2,'skill_at_capture':22}})
+        self.assertIsNone(recipes['captured_at'])
+        self.assertEqual(snap['character']['profs']['Trade'],25)
 
     def test_oversized_full_snapshot_preserves_talent_page_and_followups(self):
         self.capture_sheet(); self.import_save()
@@ -391,6 +511,49 @@ class CoverageTests(unittest.TestCase):
             (addon/'Gear.lua').write_text('function ns.ScanGear(c) return true end')
             with self.assertRaisesRegex(ValueError, 'Unreviewed'):
                 setup.validate_item_export_contract(addon)
+
+    def test_periodic_export_repair_while_dashboard_running(self):
+        from unittest.mock import patch
+        from goblin_eye.api.server import prepare_alts_export
+        from goblin_eye.ingestion.alts_forever import AltsForeverWatcher
+        from goblin_eye.ingestion import item_export_setup as setup
+        addon=self.path/'Interface/AddOns/AltsForever'
+        addon.mkdir(parents=True)
+        saved=self.path/'WTF/Account/test/SavedVariables/AltsForever.lua'
+        settings=Settings(alts_forever_paths=(str(saved),),auto_import_alts_forever=True)
+        manifest=export_contract_fixture(addon,'1.16.1').replace('1.16.1','1.19.1')
+        toc=addon/'AltsForever.toc'
+        original=b'\xef\xbb\xbf'+manifest.replace('\n','\r\n').encode()
+        toc.write_bytes(original)
+        reviewed=setup._package_digest(addon,{toc:manifest})
+        target=addon/'GoblinEyeExport.lua'
+        helper=self.path/'integrations/alts-forever/GoblinEyeExport.lua'
+        helper.parent.mkdir(parents=True)
+        helper.write_bytes((ROOT/'integrations/alts-forever/GoblinEyeExport.lua').read_bytes())
+        def error():
+            with self.db.transaction() as c:
+                return c.execute("SELECT last_error FROM sources WHERE source_key='local-alts-forever-export'").fetchone()[0]
+        watcher=AltsForeverWatcher(self.db,settings.alts_forever_paths,
+            check_export=lambda:prepare_alts_export(self.db,settings,periodic=True))
+        with patch('goblin_eye.api.server.PROJECT_ROOT',self.path):
+            prepare_alts_export(self.db,settings)
+            self.assertIn('Unreviewed',error())
+            self.assertFalse(target.exists())
+            with patch.object(setup,'REVIEWED_LINKED_PACKAGES',{reviewed}):
+                for _ in range(2):
+                    toc.write_bytes(original)
+                    target.unlink(missing_ok=True)
+                    watcher._next_check=0
+                    watcher.scan_once()
+                    self.assertIsNone(error())
+                    self.assertEqual(target.read_bytes(),helper.read_bytes())
+                    self.assertEqual(toc.read_bytes(),original+b'GoblinEyeExport.lua\r\n')
+                (addon/'Extra.lua').write_text('return true')
+                toc.write_bytes(original)
+                watcher._next_check=0
+                watcher.scan_once()
+                self.assertIn('Unreviewed',error())
+                self.assertEqual(toc.read_bytes(),original)
 
     def test_current_release_rejects_changed_schema_signatures_and_mixed_manifests(self):
         cases = (('Core.lua', 'local DB_VERSION = 3\nfunction ns.On(event, fn) end'),

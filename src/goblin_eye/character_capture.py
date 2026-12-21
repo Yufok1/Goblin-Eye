@@ -23,6 +23,17 @@ def _array(value, maximum):
         raise ValueError('Invalid character observation array')
     return list(value.values())
 
+def character_realm(char):
+    """Realm from the character sheet, else Alts' own realm key (spaces removed)."""
+    sheet = (char.get('goblinEyeCharacter') or {}).get('realm') if isinstance(char.get('goblinEyeCharacter'), dict) else None
+    if isinstance(sheet, str) and sheet.strip():
+        return sheet, 'character_sheet'
+    base = char.get('realm')
+    if isinstance(base, str) and base.strip() and len(base) <= 200:
+        return base, 'alts_realm_key'
+    return None, None
+
+
 def validate_character_capture(char):
     capture = char.get('goblinEyeCharacter')
     if capture is not None:
@@ -70,6 +81,54 @@ def validate_character_capture(char):
         for key,value in complete.items():
             _id(key)
             if value is not True: raise ValueError('Invalid completed quest flag')
+
+def export_freshness(char):
+    """Compare only observations in this snapshot, never import time or a later save."""
+    from goblin_eye.item_instances import item_string
+    base = char.get('gear')
+    gear = char.get('goblinEyeGear') or {}
+    sheet = char.get('goblinEyeCharacter') or {}
+    saved = char.get('goblinEyeSave')
+    updated = char.get('updated')
+    mismatch = []
+    for key, link in gear.get('slots', {}).items():
+        current = (base or {}).get(key)
+        if bool(current) != bool(link) or (link and item_string(link) != item_string(current)):
+            mismatch.append(int(key))
+
+    def state(capture, field):
+        if not capture:
+            return 'missing'
+        if saved:
+            if updated and updated != saved.get('baseUpdated', saved['savedAt']):
+                return 'stale'
+            if not saved[field] or capture['capturedAt'] > saved['savedAt']:
+                return 'unconfirmed'
+        elif updated and updated > capture['capturedAt']:
+            # A later base save cannot verify an older markerless export.
+            return 'unconfirmed'
+        return 'recorded'
+
+    gear_state = state(gear, 'gear')
+    sheet_state = state(sheet, 'sheet')
+    if mismatch:
+        gear_state = 'mismatch'
+    elif base is None and gear:
+        gear_state = 'unconfirmed'
+    if gear_state != 'recorded' and sheet_state == 'recorded':
+        sheet_state = 'unconfirmed'
+    def iso(value):
+        return stamp(value) if value else None
+    info = dict(gear=gear_state, sheet=sheet_state, base_updated_at=iso(updated),
+                gear_captured_at=iso(gear.get('capturedAt')), sheet_captured_at=iso(sheet.get('capturedAt')),
+                exporter_saved_at=iso(saved['savedAt']) if saved else None,
+                mismatched_slots=sorted(mismatch))
+    if gear_state != 'recorded' or sheet_state != 'recorded':
+        info['warning'] = (f'Gear export {gear_state}. Character sheet {sheet_state}. '
+                           'Do not use the sheet, talents, buffs or build as current. '
+                           'Check Alts Forever export setup in Source health before advising on gear.')
+    return info
+
 
 def sheet(char, reference, talent_limit=20, talent_offset=0):
     capture=char.get('goblinEyeCharacter')

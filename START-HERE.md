@@ -1,8 +1,9 @@
 # Goblin Eye — start here
 
 Goblin Eye puts your saved auction scans, character information, recipes, item
-sources and world locations in a local browser dashboard. This complete Windows edition includes the dashboard, MCP research server,
-optional WoWAI in-game chat, and local Windows speech.
+sources and world locations in a local browser dashboard. This standalone Windows
+edition includes the dashboard, local MCP research/companion servers, and the
+Alts Forever observation export (`integrations/alts-forever`).
 
 **You can use the dashboard without an AI subscription.** Optional AI setup comes
 after the dashboard works. Your local auction workspace is recorded as
@@ -17,8 +18,9 @@ markets are shown separately.
    ZIP: the `python` folder inside it is the bundled runtime.
 2. **Double-click `Start-Goblin-Eye.cmd`.** It prepares everything on the first
    run, then opens the dashboard. Keep its console window open while using it.
-3. If the browser does not open, visit **http://127.0.0.1:8765/**. If the page opens
-   before startup finishes, refresh it once the console says the server is running.
+3. Starting it again on Windows closes the previous Goblin Eye dashboard on
+   that port and starts a fresh one. If the browser does not open, visit
+   **http://127.0.0.1:8765/**.
 
 **The dashboard needs no additional installation.** Python is bundled in the ZIP, so you do not need
 to install Python, Node.js, npm, pip packages, an API key, or an AI subscription,
@@ -38,8 +40,9 @@ always selects this copy.
 Goblin Eye stays in its own folder, outside WoW's AddOns folder.
 Runtime profiles, temporary files and tool/model caches stay in `data/runtime`
 inside that folder. Launchers reject C: and the Windows system drive for writable
-runtime storage. Installed Windows tools may still be read from their existing
-locations. See [chat storage](docs/IN_GAME_CHAT.md#local-storage) for private agent sign-ins.
+runtime storage (unless `GOBLIN_EYE_STORAGE_ROOT` points to another non-system
+drive). Installed Windows tools may still be read from their existing locations.
+See [chat storage](docs/IN_GAME_CHAT.md#local-storage) for private agent sign-ins.
 
 ## 2. Install the addons through CurseForge
 
@@ -146,15 +149,18 @@ that client. A browser chat does not automatically gain access to your PC.
 
 You can also copy sourced dashboard results into a free chat service and ask
 questions about them. Goblin Eye supplies no model, account, credentials or
-subscription. **WoWAI is included as an optional companion; it is not required for the dashboard or other MCP clients.** `Start-Agent.cmd` is the
-connection endpoint for an AI client; double-clicking it does not open a chat UI.
+subscription.
+`Start-Agent.cmd` is the connection endpoint (`companion-mcp`) for an AI client,
+and `Run-Goblin-Eye.ps1 -ReadOnlyMcp` starts the strictly read-only `mcp`
+endpoint; double-clicking them does not open a chat UI.
 
 ## 5. Optional: chat and listen inside WoW
 
-The complete download includes WoWAI with full replies, expandable tool/evidence
-cards, source links, per-chat settings and supported current model catalogs.
-Windows Desktop speech can read summaries or full replies. No Warcraft voice
-recordings or character-cloning assets are included.
+WoWAI is an optional in-game chat window with full replies, expandable
+tool/evidence cards, source links, per-chat settings and supported current model
+catalogs. Windows Desktop speech can read summaries or full replies. No Warcraft
+voice recordings or character-cloning assets are included. It lives in the
+Goblin Eye source folder (`wow-ai/`); the standalone ZIP leaves it out.
 
 Install Node.js 22.2+ and your preferred agent CLI, then run **Setup-WoWAI.cmd**.
 It selects your WoW client/account and creates local read-only MCP connections
@@ -162,8 +168,7 @@ for Codex, Claude and Kilo. Restart WoW, enable WoW AI and its reply slots, then
 run **Start-Goblin-Eye-Chat.cmd** and type `/wow-ai`.
 Follow [In-game chat setup](docs/IN_GAME_CHAT.md) for login, model selection,
 privacy, custom paths and updates. The dashboard still needs none of these
-optional dependencies. Free models can be used where your chosen client/provider
-supports them; no paid subscription is required by Goblin Eye.
+optional dependencies.
 
 ## What is not connected yet?
 
@@ -186,7 +191,7 @@ and static spawn references do not show live mob availability.
 | --- | --- |
 | `python\python.exe` is missing | Extract the **complete** ZIP. The `python` folder is the bundled runtime and must stay inside the Goblin Eye folder. See [Python is already included](INSTALL-PYTHON.md). |
 | `Unknown configuration keys` after `goblin-eye serve` | Launch `Start-Goblin-Eye.cmd` from this extracted folder. An old global command may be selecting an older copy. Keep the new configuration keys. |
-| Port already in use | Open http://127.0.0.1:8765/ first; Goblin Eye may already be running. Use one server at a time. |
+| Port already in use | Windows restarts the previous Goblin Eye dashboard automatically. If an older release or another application holds the port, close it or choose a different `port` in `config.json`. |
 | Character or scans are empty | Confirm the addons are enabled, finish the capture/scan, then `/reload` in WoW. Check Source health for an import error. |
 | Questie data is missing | Confirm `QuestieDB` is installed alongside `Questie`, including its Forever `.toc` file. |
 | Static data is missing | Check the Forever addon version, installation folder, and Source health. Allow the first import to finish. |

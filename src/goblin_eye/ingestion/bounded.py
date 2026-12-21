@@ -3,6 +3,7 @@ from pathlib import Path
 import logging
 import time
 from goblin_eye.repository.database import is_database_busy
+from goblin_eye import diagnostics
 
 MAX_SOURCE_BYTES = 64 * 1024 * 1024
 WATCHERS = []
@@ -42,6 +43,8 @@ def resilient_run(method):
                 method(self)
                 return
             except Exception as error:
+                diagnostics.event('watcher_retry', worker=type(self).__name__, delay_seconds=delay,
+                                  reason=diagnostics.reason(error))
                 if is_database_busy(error):
                     logging.warning('%s is waiting for the database; retrying in %ss', type(self).__name__, delay)
                 else:

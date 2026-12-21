@@ -17,6 +17,11 @@ def record_capture(c, source_id, market_id, identity, observed_at, retrieved_at,
     c.executemany('''INSERT OR IGNORE INTO market_price_points VALUES (?,?,?,?,?,?,?,?)''',
         ((capture,str(p['item_key']),p.get('item_id'),p['observed_date'],p.get('minimum_copper'),
           p.get('median_copper'),p.get('available_quantity'),json.dumps(p,sort_keys=True)) for p in points))
+    # Refresh once per batch, from persisted points including any earlier rows.
+    c.execute('''INSERT OR IGNORE INTO capture_health_dates(capture_id,price_date)
+        VALUES (?, (SELECT observed_date FROM market_price_points WHERE capture_id=?
+        AND (minimum_copper IS NOT NULL OR median_copper IS NOT NULL)
+        ORDER BY observed_date DESC LIMIT 1))''', (capture, capture))
     return capture
 
 def parse_price_table(body: bytes, expected_market: str | None = None):
@@ -34,14 +39,15 @@ def parse_price_table(body: bytes, expected_market: str | None = None):
         raise ValueError('Price table count mismatch')
     seen = set()
     for row in rows:
-        # AHL1 originally had eight fields; the current feed appends estimated
-        # units sold per day times ten. Older cached tables remain valid.
-        if len(row) not in (8, 9):
-            raise ValueError(f'Unsupported AHledger price row: expected 8 or 9 fields, got {len(row)}')
+        # https://ahledger.com/developers — the extended AHL1 format appends
+        # two prices together. A 10-field row is an incomplete pair.
+        if len(row) not in (8, 9) and len(row) < 11:
+            raise ValueError(f'Unsupported AHledger price row: expected 8, 9 or 11+ fields, got {len(row)}')
         item_id = int(row[0]); integer(item_id,'item_id',1)
         if item_id in seen: raise ValueError('Duplicate price-table item')
         seen.add(item_id)
-        for value in row[1:]:
+        # Future appended fields remain in the cached source document.
+        for value in row[1:11]:
             if value: integer(int(value), 'price-table value')
     return market, observed, rows
 
@@ -51,11 +57,17 @@ def public_capture(c, source_id, market_id, document_id, body, retrieved_at, rec
     if market != expected: raise ValueError('Cached table does not match target market')
     points = []
     for row in rows:
-        values = [int(v) if v else None for v in row]
+        values = [int(v) if v else None for v in row[:11]]
+        market_price = buy_price = None
+        if len(values) == 11:
+            # Only the extended format uses blank-as-equal compression.
+            market_price = values[10] if values[10] is not None else values[1]
+            buy_price = values[9] if values[9] is not None else market_price
         points.append(dict(item_key=row[0],item_id=values[0],observed_date=observed[:10],provider_market=market,
             minimum_copper=values[2],median_copper=values[1],available_quantity=values[3],
             provider_median_7d=values[4],provider_median_30d=values[5],provider_low_30d=values[6],provider_high_30d=values[7],
-            provider_estimated_units_sold_per_day=(values[8] / 10 if len(values) == 9 and values[8] is not None else None)))
+            provider_buy_price_copper=buy_price, provider_market_price_copper=market_price,
+            provider_estimated_units_sold_per_day=(values[8] / 10 if len(values) >= 9 and values[8] is not None else None)))
     return record_capture(c,source_id,market_id,hashlib.sha256(body).hexdigest(),observed,retrieved_at,
                           'source_table',points,document_id,period='unknown',import_period=period,recovered=recovered,
                           limitations=['Configured import period is retained separately; the feed does not verify an observation phase. Use source capture dates for temporal applicability.', 'AHledger Forever community reference; not a personal scan or completed sale. Public markets remain separate; correspondence to the local economy is not assumed. Provider rolling metrics retain provider semantics. Estimated units sold per day is an AHledger estimate, not confirmed sales.'])

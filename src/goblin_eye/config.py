@@ -26,6 +26,7 @@ class Settings:
     auctionator_paths: tuple[str, ...] = ()
     watch_interval_seconds: int = 3
     auto_sync_ahledger: bool = True
+    local_scan_history_limit: int = 0
     external_refresh_minutes: int = 30
     auto_import_professiondb: bool = True
     professiondb_paths: tuple[str, ...] = ()
@@ -42,6 +43,8 @@ class Settings:
     auto_import_mapzeroth: bool = True
     mapzeroth_paths: tuple[str, ...] = ()
     auto_sync_official: bool = True
+    # Remove superseded static catalog versions shortly after the dashboard starts.
+    prune_superseded_research: bool = True
 
     @classmethod
     def load(cls, path: Path | None = None) -> "Settings":
@@ -77,6 +80,7 @@ class Settings:
                 raise ValueError(f"{key} must be one of {sorted(choices)}")
         text(self.local_realm, "local_realm", 256)
         integer(self.port, "port", 1, 65535)
+        integer(self.local_scan_history_limit, "local_scan_history_limit")
         integer(self.default_deposit_copper, "default_deposit_copper")
         rate(self.auction_cut_rate, "auction_cut_rate")
         for key in ("stale_after_hours", "watch_interval_seconds", "external_refresh_minutes"):

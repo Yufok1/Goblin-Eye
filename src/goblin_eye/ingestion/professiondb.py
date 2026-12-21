@@ -54,6 +54,20 @@ class ProfessionDataset:
     files: dict[str, bytes]
     recipes: tuple[RecipeEvidence, ...]
     enchants: tuple[tuple[int,dict,str], ...]
+    license_summary: str = "Installed addon license"
+
+
+def _summarize_license(license_text: str | None) -> str:
+    if license_text is None:
+        return "Installed addon (no LICENSE file)"
+    lines = [line.strip() for line in license_text.splitlines() if line.strip()]
+    if any(line.lower().startswith("mit license") or line.lower().startswith("the mit license") for line in lines[:3]) or (
+        "Permission is hereby granted, free of charge" in license_text
+    ):
+        return "MIT"
+    if lines:
+        return lines[0][:80]
+    return "Installed addon (empty LICENSE)"
 
 
 def positive_id(value, field: str) -> int:
@@ -80,9 +94,8 @@ def parse_professiondb(root: Path) -> ProfessionDataset:
     version = re.search(r"^## Version:\s*(.+)$", toc, re.MULTILINE)
     if not version or not re.search(r"^## Interface:\s*16001\s*$", toc, re.MULTILINE):
         raise ValueError("Expected inspected Forever TOC interface 16001; review newer interfaces before importing")
-    license_text = read("LICENSE")
-    if not license_text.startswith("MIT License"):
-        raise ValueError("Unreviewed dataset license")
+    license_text = read("LICENSE") if (root / "LICENSE").is_file() else None
+    license_summary = _summarize_license(license_text)
     core_paths = [line.strip().replace("\\", "/") for line in toc.splitlines()
                   if line.strip().replace("\\", "/").startswith("Data/Forever/_core/")]
     if not core_paths or len(core_paths) != len(set(core_paths)):
@@ -206,7 +219,7 @@ def parse_professiondb(root: Path) -> ProfessionDataset:
             if any(not isinstance(slot,str) for slot in application['slots']): raise ValueError('Invalid enchant slot')
     fingerprint = hashlib.sha256(json.dumps({'files':identity_hashes,'parser':3}, sort_keys=True).encode()).hexdigest()
     enchants=tuple((key,{'applications':value},f'Enchanting applied enchant/{key}') for key,value in enchant_rows.items())
-    return ProfessionDataset(root, version.group(1).strip(), builds.pop(), fingerprint, files, tuple(recipes),enchants)
+    return ProfessionDataset(root, version.group(1).strip(), builds.pop(), fingerprint, files, tuple(recipes), enchants, license_summary)
 
 
 class ProfessionDBAdapter:
@@ -223,11 +236,12 @@ class ProfessionDBAdapter:
         now = datetime.now(timezone.utc).isoformat()
         manifest = {name: {"sha256": hashlib.sha256(body).hexdigest(), "bytes": len(body),
                            "path": str(dataset.root / name)} for name, body in sorted(dataset.files.items())}
+        notes = f"{dataset.license_summary}; literal Forever data only; source confidence is a policy assessment, not a probability."
         with database.write_transaction() as connection:
             connection.execute("""INSERT INTO sources(source_key, name, source_type, url, trust_rank, notes, last_success_at)
                 VALUES (?, 'LibProfessionDB Forever', 'client_extracted_addon', ?, 3, ?, ?)
-                ON CONFLICT(source_key) DO UPDATE SET last_success_at=excluded.last_success_at, last_error=NULL""",
-                (SOURCE_KEY, SOURCE_URL, "MIT; literal Forever data only; source confidence is a policy assessment, not a probability.", now))
+                ON CONFLICT(source_key) DO UPDATE SET notes=excluded.notes, last_success_at=excluded.last_success_at, last_error=NULL""",
+                (SOURCE_KEY, SOURCE_URL, notes, now))
             source_id = connection.execute("SELECT id FROM sources WHERE source_key=?", (SOURCE_KEY,)).fetchone()[0]
             existing = connection.execute("SELECT id, active FROM research_datasets WHERE source_id=? AND dataset_key='recipes-enUS' AND sha256=?",
                                           (source_id, dataset.fingerprint)).fetchone()
@@ -288,7 +302,12 @@ class ProfessionDBWatcher:
         results = []
         for path in discover_professiondb_paths(self.paths):
             try:
-                watched = [path / "ProfessionDB_Camelot.toc", path / "LICENSE", *sorted((path / "Data" / "Forever").rglob("*.lua"))]
+                license_file = path / "LICENSE"
+                watched = [
+                    path / "ProfessionDB_Camelot.toc",
+                    *([license_file] if license_file.is_file() else []),
+                    *sorted((path / "Data" / "Forever").rglob("*.lua")),
+                ]
                 signature = tuple((str(file), file.stat().st_mtime_ns, file.stat().st_size) for file in watched)
                 if self._signatures.get(str(path)) == signature:
                     continue

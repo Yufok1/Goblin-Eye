@@ -10,7 +10,7 @@ your system. Extract the ZIP and run `Start-Goblin-Eye.cmd`.
 
 ```
 Goblin-Eye/
-  python/        <- bundled Python 3.12 runtime; do not move or rename it
+  python/        <- bundled Python 3.13 runtime; do not move or rename it
   src/           <- Goblin Eye source
   migrations/    <- database migrations
   web/           <- prebuilt dashboard
@@ -24,7 +24,7 @@ launcher.
 ## Requirements
 
 - Windows 10 or Windows 11
-- A writable folder to extract into
+- A writable folder on a non-system drive (such as `D:\Goblin-Eye`) to extract into
 - A browser
 
 That is the complete list. Node.js, npm, pip, an AI subscription, and an API key

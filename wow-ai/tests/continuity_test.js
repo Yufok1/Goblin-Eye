@@ -115,6 +115,23 @@ test('all adapters receive continuity on both fresh and resumed turns without st
   }
 });
 
+test('all launch adapters preserve one large current turn including its middle and end',()=>{
+  const conversation=C.forChat(transcript(),{chat:'one'});
+  const prompt='BEGIN\n'+'🔥'.repeat(32000)+'\nMIDDLE\n'+'x'.repeat(130000)+'\nEND';
+  for(const id of A.agentIds()){
+    const options={cfg:{permissionMode:'default'},cwd:'.',prompt,system:'FULL',systemShort:'SHORT',resume:'',conversation};
+    const input=A.AGENTS[id].input(options);
+    let delivered=input.stdin??input.promptFile;
+    if(id==='agy'){
+      const args=A.AGENTS[id].args({...options,input});
+      assert.equal(args[args.indexOf('--input-format')+1],'stream-json');
+      assert.equal(delivered.trim().split('\n').length,1);
+      delivered=JSON.parse(delivered).message.content;
+    }
+    assert.ok(delivered.endsWith(prompt),id);
+  }
+});
+
 test('only an explicit missing-session error before any activity permits one recovery attempt',()=>{
   for(const text of ['Session abc not found','Thread abc does not exist','No conversation found with session ID abc',
     'Unknown session abc','Invalid session identifier abc']) {

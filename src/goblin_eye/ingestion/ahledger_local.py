@@ -93,6 +93,7 @@ def missing_market_identity(raw):
 
 class LocalAHLedgerAdapter:
     economic_period = "unknown"
+    history_limit = 0
     capability = AdapterCapability(
         key="ahledger_saved_scans_v2", display_name="Local AHledger auction rows", status="ready",
         input_types=("AHledger.lua database v2 scan section",),
@@ -133,6 +134,11 @@ class LocalAHLedgerAdapter:
                 external_id = f"ahledger-local:{raw['ts']}:{digest}"
                 if connection.execute("SELECT 1 FROM snapshots WHERE external_id=?",(external_id,)).fetchone():
                     continue
+                # A saved file may still contain scans outside the retained window.
+                if self.history_limit and connection.execute("""SELECT 1 FROM snapshots
+                        WHERE source_id=? AND market_id=? AND captured_at>=?
+                        LIMIT 1 OFFSET ?""", (source_id, market_id, captured, self.history_limit-1)).fetchone():
+                    continue
                 reference = path.resolve().as_uri()+f"#scan/{raw['ts']}/{digest}"
                 cursor = connection.execute("""INSERT INTO snapshots(external_id,market_id,captured_at,source_id,game_build,
                     is_complete,confidence,evidence_kind,raw_reference,imported_at,source_complete_claim)
@@ -147,6 +153,16 @@ class LocalAHLedgerAdapter:
                 count += len(scan["rows"])
                 imported += 1
             if imported:
+                if self.history_limit:
+                    expired = connection.execute("""SELECT id,raw_reference FROM snapshots
+                        WHERE source_id=? AND market_id=? ORDER BY captured_at DESC,id DESC
+                        LIMIT -1 OFFSET ?""", (source_id, market_id, self.history_limit)).fetchall()
+                    for old in expired:
+                        connection.execute("DELETE FROM auction_rows WHERE snapshot_id=?", (old['id'],))
+                        connection.execute("DELETE FROM snapshots WHERE id=?", (old['id'],))
+                        connection.execute("""DELETE FROM source_documents WHERE source_id=? AND url=?
+                            AND NOT EXISTS (SELECT 1 FROM snapshots WHERE raw_reference=?)""",
+                            (source_id,old['raw_reference'],old['raw_reference']))
                 connection.execute("""INSERT INTO imports(adapter_key,source_id,started_at,completed_at,status,file_name,record_count)
                     VALUES (?,?,?,?,'complete',?,?)""",(self.capability.key,source_id,now,now,str(path),count))
             identity_warning = ''
@@ -195,13 +211,19 @@ class LocalAHLedgerWatcher:
                 if failed and failed[0] == signature and time.monotonic() < failed[3]:
                     continue
                 adapter = LocalAHLedgerAdapter()
+                from goblin_eye import diagnostics
+                diagnostics.event('local_ahledger_attempt', retry=bool(failed))
                 adapter.economic_period = getattr(self,"economic_period","unknown")
+                adapter.history_limit = getattr(self, "history_limit", 0)
                 results.append(adapter.import_file(self.database,path))
+                diagnostics.event('local_ahledger_complete', recovered=bool(failed))
                 self._signatures[key] = signature
                 self._failures.pop(key, None)
                 self._reported_errors.pop(key, None)
             except Exception as exc:
                 import logging
+                from goblin_eye import diagnostics
+                diagnostics.event('local_ahledger_failed', reason=diagnostics.reason(exc))
                 failed = self._failures.get(key)
                 failure = (signature, type(exc), str(exc))
                 self._failures[key] = (*failure, time.monotonic() + max(60, self.interval))

@@ -65,5 +65,9 @@ validation. Use the issue template for bugs, with personal information removed.
 
 ## Make a release
 
-See [Release process](docs/RELEASING.md). The build uses an explicit file list;
-it must never zip the working directory wholesale.
+See [Release process](docs/RELEASING.md). The build uses an explicit allowlist;
+it must never zip the working directory wholesale. The standalone Windows
+package ships only `integrations/alts-forever` (no user configs or personal
+data) alongside
+`Goblin-Eye-Chat/AGENTS.md` as a read-only workspace guide, and this project
+does not build or upload CurseForge artifacts.

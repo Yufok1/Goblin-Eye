@@ -250,12 +250,19 @@ class AHLedgerWatcher:
 
     @resilient_run
     def _run(self) -> None:
+        from goblin_eye import diagnostics
+        failed = False
         while not self._stop.is_set():
             try:
+                diagnostics.event('public_ahledger_attempt', retry=failed)
                 self.adapter.sync(self.database)
+                diagnostics.event('public_ahledger_complete', recovered=failed)
+                failed = False
             except Exception as exc:
                 if self._stop.is_set():
                     break
+                failed = True
+                diagnostics.event('public_ahledger_failed', reason=diagnostics.reason(exc))
                 now = datetime.now(timezone.utc).isoformat()
                 with self.database.write_transaction() as connection:
                     connection.execute(

@@ -116,11 +116,13 @@ class ItemInstances:
             if not isinstance(game_build,str) or not game_build or len(game_build)>100: raise ValueError('Invalid game_build')
             where.append('game_build=?'); args.append(game_build)
         clause=' AND '.join(where)
-        base=''' FROM (SELECT *,ROW_NUMBER() OVER(PARTITION BY namespace,item_string,game_build
+        base=''' FROM (SELECT id,captured_at,ROW_NUMBER() OVER(PARTITION BY namespace,item_string,game_build
             ORDER BY captured_at DESC,id DESC) latest FROM item_instance_facts WHERE '''+clause+''') WHERE latest=1'''
         with self.database.transaction() as c:
             total=c.execute('SELECT count(*)'+base,args).fetchone()[0]
-            rows=c.execute('SELECT *'+base+' ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?',(*args,limit,offset)).fetchall()
+            rows=c.execute('SELECT * FROM item_instance_facts WHERE id IN (SELECT id'+base+
+                ' ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?) ORDER BY captured_at DESC,id DESC',
+                (*args,limit,offset)).fetchall() if total > offset else []
         records=[]
         for row in rows:
             raw=json.loads(row['attributes_json'])

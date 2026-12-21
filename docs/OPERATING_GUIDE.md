@@ -8,6 +8,66 @@ you configure them or a source reports them.
 
 For companion work, read get_companion_context, then query fresh evidence.
 
+## Controlling auction storage
+
+In `config.json`, `local_scan_history_limit` defaults to 0 (no automatic
+expiry). A positive number keeps that many local AHledger listing scans by
+capture time and that many distinct Auctionator tables by import time for
+the selected market. After a new import, older scans, their detail rows
+and their cached scan documents are permanently removed. Historical
+references to expired scans may no longer resolve. The daily Auctionator
+price table, character saves, notes, static datasets and original addon
+files are retained. SQLite can reuse freed pages. The limit counts scans
+and does not impose a maximum file size.
+
+Set `auto_sync_ahledger` to false to stop downloading public market history.
+Existing public prices keep their original timestamps. Local AHledger uses
+`auto_import_ahledger_scans` and Auctionator uses `auto_discover_auctionator`.
+Restart the dashboard after changing settings.
+
+The first startup after upgrading builds source and scan counts from stored
+observations. Large databases can take time to finish this one-time step.
+Subsequent imports maintain these counts in the transaction that saves the data.
+
+## Controlling research storage
+
+Each QuestieDB, ProfessionDB, ForeverGuide or catalog update imports a new
+version and marks the previous one inactive. With `prune_superseded_research`
+(default true), the dashboard removes superseded versions about two minutes after
+it starts. It keeps every active version and, for the EverlookDB catalog, the
+newest version of each other client build, so `catalog_build` queries keep
+working. Cached source files are removed only when a removed version names them
+and no kept version does. Auction scans, characters and notes are not touched.
+
+`python -m goblin_eye prune-research` reports what would be removed.
+Add `--apply` to remove it. SQLite reuses the freed pages; to shrink the file
+itself, stop the dashboard and run `prune-research --apply --vacuum`.
+
+## Persistent diagnostics
+
+The dashboard appends UTC JSON records to `data/logs/diagnostics.jsonl` (or to a
+`logs` folder beside a database selected outside `data/`) and keeps
+four rotated files of up to 5 MiB each plus the current file. Follow it in PowerShell
+with `Get-Content .\data\logs\diagnostics.jsonl -Tail 20 -Wait`.
+The [read-only health prompt](HEALTH_CHECK_PROMPT.txt) covers the agent checks.
+
+Look for `compatibility_check`, `package_verified`, repair attempts, source
+failures and retry results. An old error at startup is a baseline. Check later
+outcomes for the same source or file ID. A successful compatibility check
+verifies the files on disk only. `capture_checked` rechecks existing evidence.
+`capture_imported` identifies a newly committed snapshot and separates category
+capture times from import time. Its gap lists refer to variants in that save.
+The character preflight also considers eligible historical exact-link evidence.
+
+The addon counts capture outcomes and retries in memory and saves the totals at
+logout or reload. Look for `exporter_session` with the same snapshot ID, or read
+`character.goblinEyeSave.diagnostics` on the character snapshot. These counts
+include bag and preview links. A failed attempt can recover on a later retry.
+Review pending updates, missing tooltips, and the final slot coverage together.
+An absent or older exporter cannot supply counts. Unsaved events cannot be
+recovered. Logs omit raw character names, links, chat, account paths and
+exception text. Source health retains the original error details.
+
 Launchers keep writable profiles, temp files and tool/model caches under
 `data/runtime` on the installation's non-system drive. They reject C: for
 runtime storage; installed binaries and Windows dependencies may still be read
@@ -52,9 +112,11 @@ The dashboard automatically imports installed Auctionator, AHledger, Alts
 Forever, ProfessionDB, Forever Guide, QuestieDB, and Mapzeroth when enabled and
 discovered. Static catalogs load on startup and are checked for file changes
 every 60 seconds. Blizzard reference pages and public AHledger refresh on the
-configured external interval (30 minutes by default). The optional modified WoWAI chat addon is bundled; these data addons
-are installed separately by the player. Keep the dashboard running for automatic ingestion; MCP queries
-read its database and do not start background import workers.
+configured external interval (30 minutes by default). These data addons are
+installed separately by the player, and the optional WoWAI chat addon by
+`Setup-WoWAI.cmd`; only `integrations/alts-forever` ships in the standalone ZIP. Keep the dashboard running for automatic
+ingestion; MCP queries read its database and do not start background import
+workers.
 
 Background importers queue database writes per local database file within the
 dashboard process. Large imports can make another import wait; dashboard and MCP

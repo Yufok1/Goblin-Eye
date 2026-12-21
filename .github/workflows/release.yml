@@ -49,17 +49,13 @@ jobs:
           $env:PYTHONPATH = Join-Path (Get-Location) 'src'
           py -3 -m unittest discover -s tests
 
-      - name: Test the optional in-game companion
-        working-directory: wow-ai
-        run: |
-          npm ci --ignore-scripts
-          npm test
+      - name: Verify the committed Python runtime against its pin
+        run: py -3 scripts/fetch_python.py --check
 
       - name: Build and verify the archive
         run: |
           py -3 scripts/build_release.py
           py -3 scripts/verify_release.py
-          py -3 scripts/build_curseforge.py
 
       - name: Create a draft release for review
         shell: pwsh
@@ -71,9 +67,6 @@ jobs:
             "dist/Goblin-Eye-*-Windows.zip" `
             "dist/Goblin-Eye-*-Windows.zip.sha256" `
             "dist/Goblin-Eye-*-Windows.validation.json" `
-            "dist/Goblin-Eye-*-CurseForge.zip" `
-            "dist/Goblin-Eye-*-CurseForge.zip.sha256" `
-            "dist/Goblin-Eye-*-CurseForge.validation.json" `
             --draft `
             --title "Goblin Eye $env:TAG" `
-            --notes "Automated draft. The Windows archive passed fresh-install, empty-database, read-only MCP, companion MCP, spaced-path and Windows launcher verification. The separate CurseForge addon ZIP passed packaging checks and requires the matching Windows companion. Review both assets before publishing; no CurseForge submission is performed."
+            --notes "Automated draft. The Windows archive passed fresh-install, empty-database, read-only MCP, companion MCP, spaced-path and Windows launcher verification."

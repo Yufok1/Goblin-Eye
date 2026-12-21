@@ -12,7 +12,7 @@ import re
 import subprocess
 import sys
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 DIST = ROOT / "dist"
@@ -21,16 +21,16 @@ ROOT_FILES = (
     ".gitattributes", ".gitignore", "AGENTS.md", "CHANGELOG.md", "CLAUDE.md",
     "CONTRIBUTING.md", "INSTALL-PYTHON.md", "LICENSE", "README.md",
     "REQUIREMENTS.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
-    "Run-Goblin-Eye.ps1", "Set-Goblin-Eye-Storage.ps1", "runtime-storage.json", "Start-Agent.cmd", "Start-Goblin-Eye.cmd",
+    "Run-Goblin-Eye.ps1", "Set-Goblin-Eye-Storage.ps1", "runtime-storage.json",
+    "Start-Agent.cmd", "Start-Goblin-Eye.cmd",
     "START-HERE.md", "config.example.json", "requirements.txt",
     "pyproject.toml", "package.json", "package-lock.json",
-    "Setup-WoWAI.cmd", "Setup-WoWAI.js", "Start-Goblin-Eye-Chat.cmd",
     "Goblin-Eye-Chat/AGENTS.md",
-    "wow-ai/README.md", "wow-ai/VOICE.md", "wow-ai/LICENSE", "wow-ai/UPSTREAM.md", "wow-ai/.gitignore",
-    "wow-ai/package.json", "wow-ai/package-lock.json", "wow-ai/build-addon.js", "wow-ai/setup.js",
 )
-ROOT_TREES = ("src", "migrations", "docs", "integrations", "python", "web/src", "web/public", "web/dist",
-              "wow-ai/bridge", "wow-ai/addon/WoWAI", "wow-ai/docs")
+ROOT_TREES = (
+    "src", "migrations", "docs", "integrations/alts-forever",
+    "python", "web/src", "web/public", "web/dist",
+)
 VENDORED_ROOT = "python"
 # Matched anywhere in a relative path.
 EXCLUDED_PARTS = {
@@ -38,15 +38,25 @@ EXCLUDED_PARTS = {
     ".vscode", ".pytest_cache", ".mypy_cache", "data", "tests", "scripts",
     "reports", "packaging", "fixtures", "characters",
 }
+EXCLUDED_RUNTIME_PARTS = {
+    "tmp", "research", "mapjobs", "backups", "voice-lab",
+    "sig", "ack", "act", "ctl", "presence",
+}
+EXCLUDED_PRIVATE_DOCS = {
+    "docs/HELLFIRE_FARM_HANDOFF.md",
+    "docs/LOOT_BASELINE_ACCEPTANCE.md",
+}
 # Matched only as a top-level directory, so web/dist stays publishable while the
 # generated /dist output directory never is.
 EXCLUDED_ROOTS = {"dist", "build", "releases"}
 EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pyd", ".db", ".sqlite", ".sqlite3", ".log", ".zip"}
+DISALLOWED_BINARY_SUFFIXES = {
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".png", ".tga", ".jpg", ".jpeg",
+    ".gif", ".ico", ".bmp", ".webp", ".wav", ".mp3", ".ogg", ".flac",
+    ".woff", ".woff2", ".ttf", ".otf", ".pdf",
+}
 REQUIRED_FILES = (
     "runtime-storage.json", "Set-Goblin-Eye-Storage.ps1",
-    "wow-ai/bridge/runtime-storage.js", "wow-ai/bridge/storage-permissions.py",
-    "wow-ai/bridge/launch-chat.js", "wow-ai/bridge/agent-profile.js", "wow-ai/bridge/connection-check.js",
-    "wow-ai/bridge/agent-sign-in.js",
     "integrations/alts-forever/GoblinEyeExport.lua",
     "src/goblin_eye/__main__.py",
     "src/goblin_eye/ingestion/static_watcher.py",
@@ -56,8 +66,7 @@ REQUIRED_FILES = (
     "migrations/001_initial.sql",
     "python/python.exe",
     "python/.goblin-eye-python.json",
-    "Setup-WoWAI.js", "Start-Goblin-Eye-Chat.cmd", "Goblin-Eye-Chat/AGENTS.md",
-    "wow-ai/bridge/speech.js", "wow-ai/bridge/config.example.json", "wow-ai/addon/WoWAI/WoWAI.lua",
+    "Goblin-Eye-Chat/AGENTS.md",
 )
 
 # Absolute machine paths must never reach a public archive. These are structural
@@ -73,23 +82,34 @@ PRIVATE_PATTERNS = (
 )
 # Agent-local configuration is matched by name, because .gitignore legitimately
 # mentions these paths in order to exclude them.
-FORBIDDEN_NAMES = {".mcp.json", ".mcp.jsonc", ".codex", ".claude", "config.json", "mcp_config.json",
-                   "kilo.json", "state.json", "transcripts.json", "speech-settings.json",
-                   "neural-voice.json", "bridge.lock"}
-# These existing, project-owned UI textures are binary, not source text.
-THEME_MEDIA = {f"integrations/theme-studio/GoblinEyeThemes/Art/{name}.tga"
-               for name in ("vellum", "hammered_iron", "cut_crystal", "orbital_seal", "starfield")}
-OWNED_MEDIA = {"wow-ai/addon/WoWAI/Media/GoblinEye.png", "wow-ai/addon/WoWAI/Media/GoblinEye.tga"} | THEME_MEDIA
+FORBIDDEN_NAMES = {
+    ".mcp.json", ".mcp.jsonc", ".codex", ".claude", "config.json", "mcp_config.json",
+    "kilo.json", "state.json", "transcripts.json", "speech-settings.json",
+    "neural-voice.json", "bridge.lock",
+}
 # A fixed DOS timestamp keeps the archive byte-identical across runs.
 FIXED_TIMESTAMP = (1980, 1, 1, 0, 0, 0)
 
 
-def project_version() -> str:
+def is_allowlisted_path(name: str) -> bool:
+    if not name or "\\" in name or name.startswith("/"):
+        return False
+    posix = PurePosixPath(name)
+    if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
+        return False
+    if name in EXCLUDED_PRIVATE_DOCS:
+        return False
+    if name == "PACKAGE-MANIFEST.json" or name in ROOT_FILES:
+        return True
+    return any(name.startswith(f"{tree}/") for tree in ROOT_TREES)
+
+
+def project_version(root: Path = ROOT) -> str:
     declared = {}
-    init = re.search(r'__version__\s*=\s*"([^"]+)"', (ROOT / "src/goblin_eye/__init__.py").read_text(encoding="utf-8"))
+    init = re.search(r'__version__\s*=\s*"([^"]+)"', (root / "src/goblin_eye/__init__.py").read_text(encoding="utf-8"))
     declared["src/goblin_eye/__init__.py"] = init.group(1) if init else None
     for name in ("pyproject.toml", "package.json", "package-lock.json"):
-        body = (ROOT / name).read_text(encoding="utf-8")
+        body = (root / name).read_text(encoding="utf-8")
         found = re.search(r'^\s*version\s*=\s*"([^"]+)"', body, re.M) if name.endswith(".toml") \
             else re.search(r'"version"\s*:\s*"([^"]+)"', body)
         declared[name] = found.group(1) if found else None
@@ -99,37 +119,34 @@ def project_version() -> str:
     return declared["pyproject.toml"]
 
 
-def collect() -> dict[str, bytes]:
+def collect(root: Path = ROOT) -> dict[str, bytes]:
     files: dict[str, bytes] = {}
     for name in ROOT_FILES:
-        path = ROOT / name
+        path = root / name
         if not path.is_file():
             raise SystemExit(f"Required release file missing: {name}")
         files[name] = path.read_bytes()
     for tree in ROOT_TREES:
-        base = ROOT / tree
+        base = root / tree
         if not base.is_dir():
             raise SystemExit(f"Required release tree missing: {tree}")
         for path in sorted(base.rglob("*")):
-            relative = path.relative_to(ROOT)
-            if relative.as_posix() in {"docs/HELLFIRE_FARM_HANDOFF.md", "docs/LOOT_BASELINE_ACCEPTANCE.md"}:
+            relative = path.relative_to(root)
+            rel_posix = relative.as_posix()
+            if rel_posix in EXCLUDED_PRIVATE_DOCS:
                 continue
             if not path.is_file() or EXCLUDED_PARTS.intersection(relative.parts):
                 continue
-            if path.name in FORBIDDEN_NAMES or any(part in {"tmp", "research", "mapjobs", "backups", "voice-lab", "sig", "ack", "act", "ctl", "presence"} for part in relative.parts):
+            if (path.name in FORBIDDEN_NAMES
+                    or FORBIDDEN_NAMES.intersection(relative.parts)
+                    or EXCLUDED_RUNTIME_PARTS.intersection(relative.parts)):
                 continue
             # The vendored interpreter legitimately ships .zip (the stdlib) and
             # .pyd (extension modules); suffix filtering applies only to project files.
             if tree != VENDORED_ROOT and (path.suffix.lower() in EXCLUDED_SUFFIXES or path.name.endswith(".egg-info")):
                 continue
-            files[relative.as_posix()] = path.read_bytes()
-    missing = [name for name in (*REQUIRED_FILES, *sorted(THEME_MEDIA),
-                                  'integrations/theme-studio/GoblinEyeThemes/Theme.lua',
-                                  'integrations/theme-studio/GoblinEyeThemes/Schema.lua',
-                                  'integrations/theme-studio/GoblinEyeThemes/Studio.lua',
-                                  'integrations/theme-studio/GoblinEyeThemes/Published.lua',
-                                  'integrations/theme-studio/GoblinEyeThemes/GoblinEyeThemes.toc',
-                                  'wow-ai/bridge/theme-mcp.js') if name not in files]
+            files[rel_posix] = path.read_bytes()
+    missing = [name for name in REQUIRED_FILES if name not in files]
     if missing:
         raise SystemExit(f"Required release file missing: {missing}")
     return files
@@ -137,35 +154,36 @@ def collect() -> dict[str, bytes]:
 
 def audit(files: dict[str, bytes]) -> None:
     for name, body in files.items():
-        if EXCLUDED_ROOTS.intersection(Path(name).parts[:1]):
+        if not name or "\\" in name or name.startswith("/"):
+            raise SystemExit(f"Release path must be relative and POSIX-formatted: {name}")
+        parts = PurePosixPath(name).parts
+        if any(part in {"", ".", ".."} for part in parts):
+            raise SystemExit(f"Unsafe release path: {name}")
+        if EXCLUDED_ROOTS.intersection(parts[:1]):
             raise SystemExit(f"Generated directory reached the archive: {name}")
-        if EXCLUDED_PARTS.intersection(Path(name).parts):
+        if EXCLUDED_PARTS.intersection(parts) or EXCLUDED_RUNTIME_PARTS.intersection(parts):
             raise SystemExit(f"Excluded path reached the archive: {name}")
-        if Path(name).name in FORBIDDEN_NAMES or Path(name).parts[0] in FORBIDDEN_NAMES:
+        if FORBIDDEN_NAMES.intersection(parts):
             raise SystemExit(f"Local or agent-local state reached the archive: {name}")
+        if not is_allowlisted_path(name):
+            raise SystemExit(f"Disallowed or non-allowlisted release path: {name}")
         # The vendored interpreter is a hash-verified upstream artifact. Its
         # binaries are not project text, so the text and privacy scans below
         # would only produce false positives; the pinned SHA-256 is the guarantee.
-        if Path(name).parts[0] == VENDORED_ROOT:
+        if parts[0] == VENDORED_ROOT:
             continue
+        suffix = PurePosixPath(name).suffix.lower()
+        if suffix in EXCLUDED_SUFFIXES or suffix in DISALLOWED_BINARY_SUFFIXES or PurePosixPath(name).name.endswith(".egg-info"):
+            raise SystemExit(f"Disallowed binary or excluded file suffix in {name}")
         for pattern, description in PRIVATE_PATTERNS:
             if pattern.search(body):
                 raise SystemExit(f"{description} found in {name}")
-        if name in OWNED_MEDIA:
-            valid=False
-            if name.endswith('.png'):
-                valid=(len(body)<=2_000_000 and body.startswith(b'\x89PNG\r\n\x1a\n')
-                    and body[12:16]==b'IHDR' and body.endswith(b'\x00\x00\x00\x00IEND\xaeB\x60\x82'))
-            elif len(body)>=18:
-                width,height=int.from_bytes(body[12:14],'little'),int.from_bytes(body[14:16],'little')
-                valid=(body[:3]==b'\x00\x00\x02' and body[16]==32
-                    and 0<width<=1024 and 0<height<=1024 and len(body)==18+width*height*4)
-            if not valid: raise SystemExit(f'Invalid owned UI texture: {name}')
-            continue
         try:
             body.decode("utf-8")
         except UnicodeDecodeError as exc:
             raise SystemExit(f"{name} is not valid UTF-8 text: {exc}") from None
+    if "config.example.json" not in files:
+        raise SystemExit("Required release file missing: config.example.json")
     settings = json.loads(files["config.example.json"])
     if settings["database_path"] != "data/goblin-eye.db":
         raise SystemExit("config.example.json must keep a relative database_path")
@@ -198,47 +216,54 @@ def verify_vendored_runtime() -> str:
     return f"Python {pin['version']} ({pin['license']}) bundled and hash-verified"
 
 
-def main() -> int:
-    version = project_version()
-    runtime = verify_vendored_runtime()
-    files = collect()
-    audit(files)
-    manifest = {
+def build_manifest(files: dict[str, bytes], version: str, runtime: str) -> dict:
+    return {
         "application": "Goblin Eye",
         "version": version,
-        "edition": "Complete Windows edition: dashboard, MCP, optional WoWAI and Desktop speech; neutral market profile",
-        "requires": "Windows 10/11. Dashboard: bundled Python. Optional in-game chat: Node >=22.2 and an agent CLI",
+        "edition": "Windows standalone edition: dashboard and MCP; neutral market profile",
+        "requires": "Windows 10/11. Dashboard and MCP: bundled Python",
         "bundled_runtime": runtime,
         "personal_data_included": False,
-        "third_party_addons_included": ["WoWAI (MIT, modified)"],
-        "wow_ai_included": True,
-        "desktop_speech_included": True,
         "warcraft_recordings_included": False,
         "files": {name: {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
                   for name, body in sorted(files.items())},
     }
-    files["PACKAGE-MANIFEST.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
 
-    DIST.mkdir(parents=True, exist_ok=True)
-    archive_path = DIST / f"Goblin-Eye-{version}-Windows.zip"
+
+def write_package(files: dict[str, bytes], version: str, runtime: str, archive_path: Path) -> tuple[dict, str]:
+    audit(files)
+    manifest = build_manifest(files, version, runtime)
+    packaged = dict(files)
+    packaged["PACKAGE-MANIFEST.json"] = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    archive_path.parent.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as archive:
-        for name, body in sorted(files.items()):
+        for name, body in sorted(packaged.items()):
             write_member(archive, f"Goblin-Eye/{name}", body)
 
     with zipfile.ZipFile(archive_path) as archive:
         if archive.testzip() is not None:
             raise SystemExit("Archive integrity check failed")
-        if len(archive.namelist()) != len(files):
+        if len(archive.namelist()) != len(packaged):
             raise SystemExit("Archive member count does not match the manifest")
         for name, details in manifest["files"].items():
             actual = archive.read(f"Goblin-Eye/{name}")
-            if hashlib.sha256(actual).hexdigest() != details["sha256"]:
+            if len(actual) != details["bytes"] or hashlib.sha256(actual).hexdigest() != details["sha256"]:
                 raise SystemExit(f"Archive content does not match the manifest: {name}")
     checksum = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    return manifest, checksum
+
+
+def main() -> int:
+    version = project_version()
+    runtime = verify_vendored_runtime()
+    files = collect()
+    archive_path = DIST / f"Goblin-Eye-{version}-Windows.zip"
+    manifest, checksum = write_package(files, version, runtime, archive_path)
     archive_path.with_suffix(".zip.sha256").write_text(f"{checksum}  {archive_path.name}\n", encoding="ascii")
     (DIST / "PACKAGE-MANIFEST.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(json.dumps({"zip": str(archive_path), "version": version, "bytes": archive_path.stat().st_size,
-                      "files": len(files), "sha256": checksum}, indent=2))
+                      "files": len(manifest["files"]) + 1, "sha256": checksum}, indent=2))
     return 0
 
 

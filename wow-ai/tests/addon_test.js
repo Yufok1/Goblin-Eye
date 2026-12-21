@@ -100,6 +100,84 @@ function connect(vm) {
   assert.equal(vm.evaluate('WoWAI.IsConnected()'), 'true', 'connected after the hello slot');
 }
 
+test('one 3508-character paste survives real Lua strip rotation, retries and cancellation', () => {
+  const P = require('../bridge/protocol');
+  const vm = newVM(); login(vm); connect(vm);
+  const text = 'Diagnostic ~f ~~\n'.padEnd(3505, 'x') + 'END';
+  vm.run('WoWAIInput:SetText(...); WoWAI.SendFromInput()', text);
+  const id = vm.num('WoWAIDB.chats[1].pendingId');
+  const first = decodeStrip(vm);
+  assert.match(first.text, /^!WA1:/);
+  vm.run('STUB.RunTimers()');
+  const second = decodeStrip(vm);
+  const receive = P.createStripReceiver();
+  for (const frame of [second, second]) {
+    assert.deepEqual(P.jobsFromStrip(frame.id, frame.text), []); // older bridge
+    assert.deepEqual(receive(frame.id, frame.text), []);
+  }
+  vm.run('STUB.RunTimers()');
+  assert.deepEqual(decodeStrip(vm), first);
+  const jobs = receive(first.id, first.text);
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].id, id);
+  assert.equal(jobs[0].text, text);
+  assert.equal(jobs[0].chat, vm.evaluate('WoWAIDB.chats[1].id'));
+  assert.equal(Buffer.from(vm.evaluate('WoWAIDB.outbox.text'), 'hex').toString(), text);
+  assert.deepEqual(receive(first.id, first.text), []);
+  assert.deepEqual(receive(second.id, second.text), []);
+  vm.run('WoWAI.Stop(); STUB.RunTimers()');
+  assert.ok(stripRecords(vm).some(r => r.flags === 'cancel=' + id));
+});
+
+test('resizing the game window refits the strip to one physical pixel per unit', () => {
+  const vm = newVM(); login(vm); connect(vm);
+  vm.run('WoWAIInput:SetText("after a resize"); WoWAI.SendFromInput()');
+  assert.equal(vm.evaluate('WoWAIStrip.scale == 768 / 1080'), 'true');
+  vm.run('function GetPhysicalScreenSize() return 2560, 1440 end; STUB.FireEvent("DISPLAY_SIZE_CHANGED")');
+  assert.equal(vm.evaluate('WoWAIStrip.scale == 768 / 1440'), 'true', 'event refits the strip in place');
+  assert.match(decodeStrip(vm).text, /after a resize/);
+  // Missed event: the next drawn strip still picks up the new size.
+  vm.run('function GetPhysicalScreenSize() return 1600, 900 end; WoWAI.Stop()');
+  assert.equal(vm.evaluate('WoWAIStrip.scale == 768 / 900'), 'true', 'each draw refits the strip');
+});
+
+test('large UTF-8 records arrive intact or are rejected as a whole', () => {
+  const P = require('../bridge/protocol');
+  const vm = newVM();
+  const fragment = text => {
+    vm.run('FRAMES=table.concat(WoWAI_Codec.Fragment(65543, ...), string.char(30))', text);
+    return vm.evaluate('FRAMES').split('\x1e');
+  };
+  const prefix = ['session', 'c1', 65543, '', 'n;agent=kilo;c', 'title', 'sender', ''].join('\x1f');
+  const prompt = '🌏'.repeat(65535) + 'DONE';
+  const frames = fragment(prefix + prompt);
+  assert.ok(frames.length > 80);
+  assert.ok(frames.every(f => Buffer.byteLength(f) <= 3200 && !f.includes('\ufffd')));
+  const receive = P.createStripReceiver();
+  const jobs = frames.reverse().flatMap(f => receive(7, f));
+  assert.equal(jobs.length, 1);
+  assert.equal(jobs[0].text, prompt);
+  assert.equal(jobs[0].ctx, 'sender');
+  assert.equal(jobs[0].newSession, true);
+  assert.equal(jobs[0].agent, 'kilo');
+  const corrupt = P.createStripReceiver();
+  assert.deepEqual(frames.flatMap(f => corrupt(7, f.replace('DONE', 'FAIL'))), []);
+  const [a,b] = fragment(prefix + 'x'.repeat(5000));
+  assert.deepEqual(receive(7, a, 0), []);
+  assert.deepEqual(receive(7, b, 301000), []); // expired
+  assert.deepEqual(receive(8, a, 301001), []); // wrong frame ID
+  assert.equal(receive(7, a, 301002).length, 1);
+});
+
+test('an oversized draft survives Send without consuming an id', () => {
+  const vm = newVM(); login(vm); connect(vm);
+  const seq = vm.num('WoWAIDB.lastSeq');
+  vm.run('WoWAIInput:SetText(string.rep("x", 262145)); WoWAI.SendFromInput()');
+  assert.equal(vm.num('#WoWAIInput:GetText()'), 262145);
+  assert.equal(vm.num('WoWAIDB.lastSeq'), seq);
+  assert.equal(vm.evaluate('WoWAIDB.chats[1].pendingId'), null);
+});
+
 test('Stop emits a cancellation control, preserves drafts and ignores the old reply', () => {
   const vm = newVM(); login(vm); connect(vm);
   const button = () => vm.evaluate('(function() for _,f in ipairs(STUB.frames) do if f.text=="Stop" then return f.enabled end end end)()');

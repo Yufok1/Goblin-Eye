@@ -95,20 +95,51 @@ class ItemGraph:
         with self.database.transaction() as connection:
             rows = connection.execute(RECIPE_SELECT + " WHERE d.active=1 AND " + filters[relation] +
                                       " ORDER BY r.profession, r.name, r.spell_id, s.trust_rank", (item_id,)).fetchall()
-            return [self._expand(connection, row) for row in rows]
+            return self._expand_many(connection, rows)
 
     @staticmethod
     def _expand(connection, row) -> dict[str, Any]:
-        recipe = dict(row)
-        recipe["attributes"] = json.loads(recipe.pop("attributes_json"))
-        recipe["limitations"] = json.loads(recipe.pop("limitations_json"))
-        recipe["reagents"] = [dict(value) for value in connection.execute(
-            """SELECT rf.item_id, rf.quantity, (SELECT name FROM selected_item_names WHERE item_id=rf.item_id) name
-            FROM reagent_facts rf WHERE rf.recipe_fact_id=? ORDER BY rf.item_id""", (row["id"],))]
-        recipe["teaching_items"] = [dict(value) for value in connection.execute(
-            "SELECT item_id, raw_reference FROM recipe_teaching_items WHERE recipe_fact_id=? ORDER BY item_id",
-            (row["id"],))]
-        return recipe
+        return ItemGraph._expand_many(connection, [row])[0]
+
+    @staticmethod
+    def _expand_many(connection, rows) -> list[dict[str, Any]]:
+        # Batch reagent, teaching-item and name lookups. A correlated subquery on
+        # selected_item_names re-ranks every candidate name per recipe (~0.4 s each).
+        recipes = []
+        for row in rows:
+            recipe = dict(row)
+            recipe["attributes"] = json.loads(recipe.pop("attributes_json"))
+            recipe["limitations"] = json.loads(recipe.pop("limitations_json"))
+            recipe["reagents"] = []
+            recipe["teaching_items"] = []
+            recipes.append(recipe)
+        by_id: dict[int, list[dict[str, Any]]] = {}
+        for recipe in recipes:
+            by_id.setdefault(recipe["id"], []).append(recipe)
+        ids = list(by_id)
+        reagents, item_ids = [], set()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ",".join("?" * len(chunk))
+            for value in connection.execute(f"""SELECT recipe_fact_id, item_id, quantity FROM reagent_facts
+                    WHERE recipe_fact_id IN ({marks}) ORDER BY recipe_fact_id, item_id""", chunk):
+                reagents.append(value)
+                item_ids.add(value["item_id"])
+            for value in connection.execute(f"""SELECT recipe_fact_id, item_id, raw_reference FROM recipe_teaching_items
+                    WHERE recipe_fact_id IN ({marks}) ORDER BY recipe_fact_id, item_id""", chunk):
+                for recipe in by_id[value["recipe_fact_id"]]:
+                    recipe["teaching_items"].append({"item_id": value["item_id"], "raw_reference": value["raw_reference"]})
+        names: dict[int, str] = {}
+        ordered = sorted(item_ids)
+        for start in range(0, len(ordered), 500):
+            chunk = ordered[start:start + 500]
+            names.update((value[0], value[1]) for value in connection.execute(
+                f"SELECT item_id, name FROM selected_item_names WHERE item_id IN ({','.join('?' * len(chunk))})", chunk))
+        for value in reagents:
+            for recipe in by_id[value["recipe_fact_id"]]:
+                recipe["reagents"].append({"item_id": value["item_id"], "quantity": value["quantity"],
+                                           "name": names.get(value["item_id"])})
+        return recipes
 
     def recipe(self, fact_id: int, snapshot_id=None) -> dict[str, Any] | None:
         integer(fact_id,"fact_id",1)
@@ -121,7 +152,7 @@ class ItemGraph:
                                                        (row["dataset_id"],)).fetchone()[0])
             alternatives = connection.execute(RECIPE_SELECT + " WHERE d.active=1 AND r.spell_id=? AND r.id<>?",
                                              (row["spell_id"], fact_id)).fetchall()
-            result["other_source_assertions"] = [self._expand(connection, value) for value in alternatives]
+            result["other_source_assertions"] = self._expand_many(connection, alternatives)
         result['learning_plan']=self._learning_plan(result,snapshot_id)
         return result
 
@@ -165,9 +196,12 @@ class ItemGraph:
             plan['character']={'name':row['name'],'captured_at':row['captured_at'],'skill':skill,
                 'learned_recipe_status':'recorded_known' if known else 'not_recorded',
                 'crafter_status':'recorded_profession' if skill is not None else 'needs_other_crafter_or_unrecorded_profession',
+                # A recorded bag or bank without the item holds none of it at capture.
                 'inventory_materials':[{'item_id':r['item_id'],'required':r['quantity'],
-                    'bag_quantity':char.get('bags',{}).get(str(r['item_id'])) if 'bags' in char else None,
-                    'bank_quantity':char.get('bank',{}).get(str(r['item_id'])) if 'bank' in char else None} for r in recipe['reagents']]}
+                    'bag_quantity':char['bags'].get(str(r['item_id']),0) if isinstance(char.get('bags'),dict) else None,
+                    'bank_quantity':char['bank'].get(str(r['item_id']),0) if isinstance(char.get('bank'),dict) else None}
+                    for r in recipe['reagents']],
+                'inventory_basis':'Counts at capture. 0 means absent from the recorded bags or bank; null means that location was not recorded.'}
         return plan
 
     def datasets(self) -> list[dict[str, Any]]:

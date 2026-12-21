@@ -8,7 +8,7 @@
 //   kilo    Kilo CLI      `kilo run --format json`, prompt on stdin
 //   grok    xAI Grok      `grok --prompt-file … --output-format streaming-json`
 //   agy     Antigravity   `agy -p=… --output-format stream-json`, prompt on the
-//                         command line, so it is length-bounded
+//                         command line or one stream-json turn on stdin
 //   hermes  Hermes        `hermes chat -Q`, prompt on stdin
 //
 // Parsing is pure; command resolution reads disk and explicit cancellation
@@ -482,6 +482,18 @@ function agyToolDirectory(cwd) {
   }
 }
 
+// Stay below the Windows command-line limit. Keep the usual CLI invocation
+// for small messages and move the entire turn to stdin before it would be cut.
+function agyTurn({cwd, prompt, conversation, system, systemShort}) {
+  const context = contextBlock(agyToolDirectory(cwd) + (system || systemShort || '')).slice(0, 12000);
+  const text = String(prompt || '');
+  const bounded = Continuity.attach(text, conversation, {maxBytes: 24000 - context.length});
+  const inline = context + bounded;
+  if (bounded.endsWith(text) && JSON.stringify(inline).length <= 24000) return {inline};
+  const content = context + Continuity.attach(text, conversation);
+  return {stdin: JSON.stringify({type: 'user', message: {role: 'user', content}}) + '\n'};
+}
+
 function agyResearchSettings() {
   let permissions = {};
   const storage = process.env.GOBLIN_EYE_STORAGE_ROOT;
@@ -629,14 +641,10 @@ const AGENTS = {
     install: 'Install Google Antigravity CLI (agy) and run `agy` once to log in.',
     windowsPaths: () => [path.join(host(process.env, 'LOCALAPPDATA') || '', 'agy', 'bin', 'agy.exe')],
     posixPaths: () => [],
-    args({ cfg, resume, cwd, prompt, conversation, system, systemShort, timeoutMs }) {
-      const text = String(prompt || '');
-      const note = '\n[User prompt truncated to fit the agy command line.]';
-      const context = contextBlock(agyToolDirectory(cwd) + (system || systemShort || '')).slice(0, 12000);
-      const available = Math.max(0, 24000 - context.length - note.length);
-      const bounded = conversation ? Continuity.attach(text, conversation, {maxBytes: available})
-        : text.length > available ? text.slice(0, available) + note : text;
-      const a = [`-p=${context}${bounded}`, '--output-format', 'stream-json', '--add-dir', cwd,
+    args({ cfg, resume, cwd, prompt, conversation, system, systemShort, timeoutMs, input }) {
+      const turn = input || agyTurn({cwd, prompt, conversation, system, systemShort});
+      const flags = turn.stdin ? ['--print=', '--input-format', 'stream-json'] : ['-p=' + turn.inline];
+      const a = [...flags, '--output-format', 'stream-json', '--add-dir', cwd,
         '--print-timeout', `${Math.max(1, Math.ceil((timeoutMs || 1800000) / 1000))}s`];
       const mode = cfg.permissionMode || 'acceptEdits';
       const extra = Array.isArray(cfg.extraArgs) ? cfg.extraArgs : [];
@@ -652,7 +660,7 @@ const AGENTS = {
       if (cfg.model) a.push('--model', cfg.model);
       return a.concat(extra);
     },
-    input: () => ({}), env: env => env, parser: agyParser,
+    input: agyTurn, env: env => env, parser: agyParser,
   },
   hermes: {
     name: 'Hermes', command: 'hermes',

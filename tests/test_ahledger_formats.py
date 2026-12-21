@@ -68,6 +68,25 @@ class AHLedgerFormatTests(unittest.TestCase):
         self.assertIsNone(point['minimum_copper'])
         self.assertIsNone(point['available_quantity'])
         self.assertIsNone(point['metrics']['provider_estimated_units_sold_per_day'])
+        self.assertIsNone(point['metrics']['provider_buy_price_copper'])
+        self.assertIsNone(point['metrics']['provider_market_price_copper'])
+
+    def test_extended_prices_keep_explicit_zero_and_resolve_compressed_pair(self):
+        cases = [(':19:18',19,18), ('::',20,20), ('::17',17,17), (':14:',14,20),
+                 (':0:0',0,0), ('::17:future',17,17)]
+        for suffix, _, _ in cases:
+            self.sync(BASE_ROW + ':4' + suffix)
+        points = MarketHistory(self.db).points(2589, MARKET)['records']
+        self.assertCountEqual([(p['metrics']['provider_buy_price_copper'],
+                                p['metrics']['provider_market_price_copper']) for p in points],
+                              [(buy,market) for _,buy,market in cases])
+        for point in points:
+            self.assertEqual(point['minimum_copper'],18)
+            self.assertEqual(point['median_copper'],20)
+            self.assertEqual(point['metrics']['provider_estimated_units_sold_per_day'],0.4)
+        for bad in (':4:-1:', ':4::wrong', ':x:6:7'):
+            with self.assertRaises(ValueError):
+                self.sync(BASE_ROW+bad)
 
     def test_bad_width_and_estimates_are_rejected(self):
         for row in [BASE_ROW.rsplit(':', 1)[0], BASE_ROW + ':4:5',

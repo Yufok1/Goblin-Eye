@@ -20,7 +20,7 @@ function bridgeFixture({slots = 2} = {}) {
   for (const file of ['bridge.js', 'models.js', 'protocol.js', 'continuity.js', 'agents.js', 'runtime-storage.js',
     'storage-permissions.py', 'hidden-child-process.js', 'hidden-console.py', 'background-process.js',
     'companion-client.js', 'companion-worker.js', 'research.js', 'evidence.js', 'publisher.js', 'activity.js',
-    'instance-lock.js', 'kilo-policy.js', 'speech.js', 'speak.ps1', 'install-slots.js', 'connection-check.js', 'theme-studio.js', 'theme-schema.js', 'theme-saved.js']) {
+    'instance-lock.js', 'kilo-policy.js', 'speech.js', 'speak.ps1', 'install-slots.js', 'connection-check.js', 'theme-studio.js', 'theme-schema.js', 'theme-saved.js', 'fs-retry.js']) {
     fs.copyFileSync(path.join(source, file), path.join(root, file));
   }
   fs.copyFileSync(path.join(source, '../../runtime-storage.json'), path.join(packageDir, 'runtime-storage.json'));

@@ -29,6 +29,28 @@ class AuctionatorFormatTests(unittest.TestCase):
         with self.db.transaction() as c:
             return market_profile(c)
 
+    def test_limit_preserves_daily_records_and_handles_restored_prices(self):
+        configure_market(self.db, Settings(local_realm='Test Realm'))
+        adapter = AuctionatorSavedVariablesAdapter()
+        adapter.history_limit = 2
+        def save(day, price):
+            capture = AuctionatorCapture(1790980000, 8, {
+                'TestRealm': {'version': 2, '4306': {'m':price,'h':{day:price}}}})
+            with patch('goblin_eye.ingestion.auctionator.parse_auctionator_file', return_value=capture):
+                return adapter.import_file(self.db, self.path)
+        self.assertEqual(save(2467,100).records,1)
+        self.assertEqual(save(2467,100).records,0)
+        save(2467,200)
+        save(2467,100)
+        self.assertEqual(save(2467,200).records,1)
+        save(2468,300)
+        with self.db.transaction() as c:
+            for table in ('market_captures','market_price_points','source_documents','capture_health_dates'):
+                self.assertEqual(c.execute(f'SELECT count(*) FROM {table}').fetchone()[0],2)
+            self.assertEqual([r[0] for r in c.execute(
+                'SELECT current_min_unit_copper FROM price_observations ORDER BY scan_day')],[200,300])
+            self.assertFalse(c.execute('PRAGMA foreign_key_check').fetchall())
+
     def test_mixed_serialized_and_literal_tables_decode_without_executing_lua(self):
         # CBOR {version: 2, "4306": {m: 100}}; no personal fixture is committed.
         cbor = b'\xa2\x67version\x02\x644306\xa1\x61m\x18\x64'
@@ -55,13 +77,18 @@ class AuctionatorFormatTests(unittest.TestCase):
                 '["PvP Horde"]={serialized=true,' + parts + '}}\nAUCTIONATOR_POSTING_HISTORY = {}')
 
         save(f'{item}, {version}')
+        original = parse_auctionator_file(self.path)
+        null = quoted(b'\xf6')
+        save(f'[0]={null}, {item}, {version}')
+        self.assertEqual(parse_auctionator_file(self.path).markets, original.markets)
         configure_market(self.db, Settings(local_ruleset='pvp', local_faction='horde'))
         result = AuctionatorSavedVariablesAdapter().import_file(self.db, self.path)
         self.assertEqual(result.records, 1)
         with self.db.transaction() as c:
             row = c.execute('SELECT item_id, scan_day, current_min_unit_copper FROM price_observations').fetchone()
             self.assertEqual(tuple(row), (4306, 1234, 100))
-        for parts in (f'{item},version=2', f'{version},{version}', f'{version},[3]={item}',
+        for parts in (f'[0]={item},{version}', f'[0]={null}', f'[0]={null},{version},[3]={item}',
+                      f'{item},version=2', f'{version},{version}', f'{version},[3]={item}',
                       f'{version},42', quoted(b'\xa1\x67version\x03'), quoted(b'\xa0\x00')):
             with self.subTest(parts=parts):
                 save(parts)

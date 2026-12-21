@@ -259,6 +259,17 @@ async function showCharacter(snapshotId) {
         $("#detail-content").querySelectorAll("[data-item]").forEach(button => button.addEventListener("click", () => void showItem(Number(button.dataset.item))));
         $(".app-shell").classList.add("detail-open");
         $("#detail-content").insertAdjacentHTML("afterbegin", '<section id="character-quests"><p>Loading active quests…</p></section>');
+        const times = character.export_freshness;
+        const audit = character.research_preflight;
+        if (times) {
+            const blocked = audit?.audit_readiness === "blocked";
+            $("#detail-content").insertAdjacentHTML("afterbegin", `<section class="${blocked ? "warning-box" : "muted"}">
+        <strong>${blocked ? "Gear audit blocked" : "Character capture times"}</strong>
+        ${character.export_warning ? `<p>${esc(character.export_warning)}</p>` : ""}
+        <p>Alts update · ${esc(times.base_updated_at)}<br>Gear export · ${esc(times.gear_captured_at)}<br>Character sheet · ${esc(times.sheet_captured_at)}</p>
+        ${audit?.blocking_slots.length ? `<p>Missing exact stats · ${esc(audit.blocking_slots.join(", "))}</p>` : ""}
+      </section>`);
+        }
         void showActiveQuests(snapshotId, request);
     }
     catch (error) {
@@ -277,6 +288,11 @@ async function renderCharacters() {
         if (request !== catalogRequest || state.view !== "characters")
             return;
         $("#evidence-grid").innerHTML = result.characters.map(character => `<button class="evidence-card item-card" data-character="${character.snapshot_id}"><p class="eyebrow">Level ${esc(character.level)} · ${esc(character.race)} ${esc(character.class_token)}</p><h4>${esc(character.name)}</h4><p>${esc(character.realm)} · Build ${esc(character.game_build)}</p><p class="muted">Source ${esc(character.source_key)}<br>Saved ${esc(character.captured_at ?? "time unknown")} · Imported ${esc(character.imported_at)}</p><div class="card-action"><span>Inspect character evidence</span><b>↗</b></div></button>`).join("") || `<div class="empty">No character observations saved yet.</div>`;
+        for (const character of result.characters) {
+            if (character.export_warning) {
+                document.querySelector(`[data-character="${character.snapshot_id}"] .card-action`)?.insertAdjacentHTML("beforebegin", '<p class="warning-box">Check gear and sheet captures</p>');
+            }
+        }
         $("#evidence-grid").insertAdjacentHTML("beforeend", `<article class="source-card"><h4>Refresh character data</h4><p>${esc(result.refresh_instructions)}</p></article>`);
         $("#evidence-grid").querySelectorAll("[data-character]").forEach(button => button.addEventListener("click", () => void showCharacter(Number(button.dataset.character))));
     }

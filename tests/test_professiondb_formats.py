@@ -155,6 +155,21 @@ class ProfessionDBFormatTests(unittest.TestCase):
             self.assertEqual(c.execute('SELECT COUNT(*) FROM recipe_facts').fetchone()[0], 2)
             self.assertEqual(c.execute('SELECT sha256 FROM research_datasets WHERE active=1').fetchone()[0], before)
 
+    def test_changed_or_absent_license_file_does_not_block_local_import(self):
+        self.addon()
+        (self.root / 'LICENSE').write_text('\n  Copyright (c) 2026 Author\nAll rights reserved.\n', encoding='utf-8')
+        result = ProfessionDBAdapter().import_file(self.db, self.root)
+        self.assertEqual(result.records, 2)
+        with self.db.transaction() as c:
+            notes = c.execute("SELECT notes FROM sources WHERE source_key='libprofessiondb-forever'").fetchone()[0]
+        self.assertTrue(notes.startswith('Copyright (c) 2026 Author;'))
+
+        (self.root / 'LICENSE').unlink()
+        ProfessionDBAdapter().import_file(self.db, self.root)
+        with self.db.transaction() as c:
+            notes = c.execute("SELECT notes FROM sources WHERE source_key='libprofessiondb-forever'").fetchone()[0]
+        self.assertTrue(notes.startswith('Installed addon (no LICENSE file);'))
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -35,10 +35,13 @@ def parser() -> argparse.ArgumentParser:
     root.add_argument("--config", type=Path, default=Path("config.json"))
     root.add_argument("--database", type=Path, help="Override the configured SQLite path")
     commands = root.add_subparsers(dest="command", required=True)
-    commands.add_parser("recover-history", help="Replay cached supported price tables and preserve legacy daily state")
+    commands.add_parser("recover-history", help="Disabled: bulk history recovery is turned off by the auction policy; always exits with an error")
     commands.add_parser("reset-auctions", help="Erase auction evidence and ignore old saved scans; retain static research and characters")
     commands.add_parser("reset-personal-data", help="With dashboard stopped: erase all character exports and auction evidence, pause auction imports in config, create no backup")
     commands.add_parser("init", help="Create an empty, migrated local database")
+    prune = commands.add_parser("prune-research", help="Report superseded static catalog versions; --apply removes them, keeping the active and newest-per-build versions")
+    prune.add_argument("--apply", action="store_true", help="Delete the reported versions (default is a dry run)")
+    prune.add_argument("--vacuum", action="store_true", help="With --apply and the dashboard stopped: shrink the database file")
     commands.add_parser("characters", help="List latest imported character snapshots")
     commands.add_parser("companion", help="Read bounded player goals and recent notes as JSON")
     companion_add = commands.add_parser("companion-add", help="Save a personal goal, note or session report")
@@ -52,7 +55,9 @@ def parser() -> argparse.ArgumentParser:
     companion_status = commands.add_parser("companion-status", help="Mark a companion entry active, completed or archived")
     companion_status.add_argument("entry_id", type=int)
     companion_status.add_argument("status", choices=("active", "completed", "archived"))
-    commands.add_parser("serve", help="Run the local dashboard and API")
+    dashboard = commands.add_parser("serve", help="Run the local dashboard and API")
+    dashboard.add_argument("--initialize", action="store_true", help="Initialize or migrate before serving")
+    dashboard.add_argument("--open-browser", action="store_true", help="Open the dashboard after binding")
     observations = commands.add_parser("observations", help="Print sourced market observations as JSON")
     observations.add_argument("--item-id", type=int)
     observations.add_argument("--market-key")
@@ -104,6 +109,19 @@ def main() -> None:
     validate_storage(Path(settings.database_path).absolute().resolve())
     read_only = args.command in {"characters", "companion", "observations", "sources", "next-data", "mcp", "research"}
     database = Database(settings.database_path, read_only=read_only)
+    if args.command == "serve":
+        from goblin_eye.auction_policy import configure_market
+        from goblin_eye.dashboard_instance import dashboard_instance
+        with dashboard_instance(settings.port) as replaced:
+            if args.initialize:
+                initialize_database(database)
+                print(f"Initialized/migrated database at {database.path}. No invented data was added.")
+            else:
+                database.require_ready(project_path("migrations"))
+            configure_market(database, settings)
+            if not replaced():
+                serve(database, settings, replaced=replaced, open_browser=args.open_browser)
+        return
     if args.command == "init":
         initialize_database(database)
     else:
@@ -114,6 +132,8 @@ def main() -> None:
         configure_market(database, settings)
     def configured(adapter):
         adapter.economic_period = settings.economic_period
+        if isinstance(adapter, (AuctionatorSavedVariablesAdapter, LocalAHLedgerAdapter)):
+            adapter.history_limit = settings.local_scan_history_limit
         return adapter
 
     if args.command == "init":
@@ -137,8 +157,22 @@ def main() -> None:
         print(json_text(reset_auctions(database,settings.auctionator_paths)))
     elif args.command == "recover-history":
         print(json_text(recover_history(database)))
-    elif args.command == "serve":
-        serve(database, settings)
+    elif args.command == "prune-research":
+        from goblin_eye.retention import prune_superseded, vacuum
+        if args.vacuum:
+            if not args.apply:
+                raise ValueError('--vacuum requires --apply')
+            import socket
+            try:
+                with socket.create_connection((settings.host, settings.port), timeout=1):
+                    raise ValueError('Stop the dashboard before --vacuum; it needs exclusive use of the database.')
+            except OSError:
+                pass
+        report = prune_superseded(database, apply=args.apply)
+        if args.vacuum:
+            vacuum(database)
+            report['vacuumed'] = True
+        print(json_text(report))
     elif args.command == "characters":
         print(json_text(service.characters.list()))
     elif args.command == "companion":
@@ -170,6 +204,7 @@ def main() -> None:
             settings.watch_interval_seconds,
         )
         watcher.adapter.economic_period = settings.economic_period
+        watcher.adapter.history_limit = settings.local_scan_history_limit
         results = watcher.scan_once()
         print(f"Watching {len(discover_auctionator_files(settings.auctionator_paths))} Auctionator file(s); imported {sum(result.records for result in results)} record(s).")
         try:

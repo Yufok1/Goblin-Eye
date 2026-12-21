@@ -39,6 +39,22 @@ class LocalAHLedgerTests(unittest.TestCase):
     def selected(self):
         auction_policy.configure_market(self.db, Settings(local_realm='Selected', local_faction='horde'))
 
+    def test_history_limit_keeps_newest_and_skips_expired_saved_scans(self):
+        adapter = LocalAHLedgerAdapter()
+        adapter.history_limit = 2
+        scans = [self.scan(ts=1790980000+i, data=f'4306:2:{100+i}:0:1') for i in range(3)]
+        self.save(scans[:2])
+        self.assertEqual(adapter.import_file(self.db,self.path).snapshots,2)
+        self.save(scans)
+        self.assertEqual(adapter.import_file(self.db,self.path).snapshots,1)
+        self.assertEqual(adapter.import_file(self.db,self.path).snapshots,0)
+        with self.db.transaction() as c:
+            self.assertEqual([r[0] for r in c.execute(
+                'SELECT buyout_copper FROM auction_rows ORDER BY buyout_copper')],[101,102])
+            for table in ('snapshots','source_documents','auction_health_counts'):
+                self.assertEqual(c.execute(f'SELECT count(*) FROM {table}').fetchone()[0],2)
+            self.assertFalse(c.execute('PRAGMA foreign_key_check').fetchall())
+
     def test_blank_realm_does_not_block_identified_scans_or_change_their_provenance(self):
         self.selected()
         good = self.scan()

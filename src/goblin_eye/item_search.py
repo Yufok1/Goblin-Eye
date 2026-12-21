@@ -1,8 +1,11 @@
 """Search every available item stat field and item-effect text in the local research data."""
+import copy
+import difflib
 import json
 import re
+import threading
 from functools import lru_cache
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from .ingestion.foreverguide_items import GEAR_STATS, TOOLTIP_STATS
 from .item_instances import normalize_stats
 
@@ -30,8 +33,14 @@ _EVERLOOK_STATS = {'crit':'crit_percent','hit':'hit_percent','spell_hit':'spell_
 
 def numeric_fields(raw, prefix):
     # Native keys stay searchable even before an adapter knows their meaning.
-    return {prefix + ':' + k: v for k, v in raw.items()
-            if type(v) in (int, float) or (isinstance(v, list) and v and all(type(n) in (int, float) for n in v))}
+    # This runs for every catalog row, so it avoids per-value tuple tests.
+    prefix += ':'
+    out = {}
+    for k, v in raw.items():
+        kind = type(v)
+        if kind is int or kind is float or (kind is list and v and all(type(n) in (int, float) for n in v)):
+            out[prefix + k] = v
+    return out
 
 
 def observed_stats(raw):
@@ -97,17 +106,51 @@ def item_evidence(c, scope, include_classic):
                    (v for v in a.get('tooltip',{}).values() if v != meta.get('name')))
 
 
-def list_stats(database, scope='all', include_classic=False, limit=100, offset=0):
+# Building the evidence stream parses every catalog row (several seconds). Cache
+# small per-query results per process, keyed by the database and a fingerprint
+# of the active datasets and observed links, so later pages are immediate.
+_CACHE = OrderedDict()
+_CACHE_LOCK = threading.Lock()
+_CACHE_SIZE = 16
+
+
+def _fingerprint(c):
+    datasets = c.execute("""SELECT group_concat(id || ':' || coalesce(sha256, ''), ',')
+        FROM (SELECT id, sha256 FROM research_datasets WHERE active=1 ORDER BY id)""").fetchone()[0]
+    observed = tuple(c.execute('SELECT count(*), max(id) FROM item_instance_facts').fetchone())
+    return datasets, observed
+
+
+def _cached(key, build):
+    with _CACHE_LOCK:
+        if key in _CACHE:
+            _CACHE.move_to_end(key)
+            return _CACHE[key]
+    value = build()
+    with _CACHE_LOCK:
+        _CACHE[key] = value
+        while len(_CACHE) > _CACHE_SIZE:
+            _CACHE.popitem(last=False)
+    return value
+
+
+def _stat_index(c, scope, include_classic):
     counts = defaultdict(set)
     origins = defaultdict(set)
+    for item_id, _, _, stats, source, _ in item_evidence(c, scope, include_classic):
+        for key in stats:
+            counts[key].add(item_id)
+            origins[key].add(source['origin'])
+    return {k: len(v) for k, v in counts.items()}, {k: sorted(v) for k, v in origins.items()}
+
+
+def list_stats(database, scope='all', include_classic=False, limit=100, offset=0):
     with database.transaction() as c:
         c.execute('BEGIN')
-        for item_id, _, _, stats, source, _ in item_evidence(c, scope, include_classic):
-            for key in stats:
-                counts[key].add(item_id)
-                origins[key].add(source['origin'])
+        key = ('stats', str(getattr(database, 'path', id(database))), _fingerprint(c), scope, include_classic)
+        counts, origins = _cached(key, lambda: _stat_index(c, scope, include_classic))
     keys = sorted(counts, key=str.casefold)
-    return dict(records=[dict(stat=k, item_count=len(counts[k]), origins=sorted(origins[k]))
+    return dict(records=[dict(stat=k, item_count=counts[k], origins=origins[k])
                          for k in keys[offset:offset+limit]], total=len(keys), offset=offset, limit=limit,
                 next_offset=offset+limit if offset+limit<len(keys) else None,
                 interpretation='Counts include recorded zeroes. Source-prefixed keys are native fields and may include numeric metadata.')
@@ -158,11 +201,19 @@ def search(database, stat=None, effect=None, max_required_level=None, min_value=
         line_words = words(line)
         return any(w <= line_words for w in word_sets)
 
-    hits = {}
-    matched_keys = set()
-    with database.transaction() as c:
-        c.execute('BEGIN')
+    def known_key(key):
+        folded = key.casefold()
+        if folded in exact or (':' in key and key.split(':', 1)[1].casefold() in exact):
+            return True
+        return not bounded and ':' not in key and any(w <= words(key) for w in word_sets)
+
+    def scan(c):
+        hits = {}
+        matched_keys = set()
+        all_keys = set()
         for item_id,name,level,stats,source,lines in item_evidence(c,scope,include_classic):
+            if effect is None:
+                all_keys.update(stats)
             if max_required_level is not None and (level is None or level > max_required_level):
                 continue
             matched = {k:v for k,v in stats.items() if matches_key(k) and matches_amount(v)}
@@ -178,13 +229,33 @@ def search(database, stat=None, effect=None, max_required_level=None, min_value=
                 item['name'] = name
             if all(e['origin'] != source['origin'] for e in item['evidence']):
                 item['evidence'].append(dict(source, stats=matched, effect_lines=text, required_level=level))
+        unknown = None
+        if effect is None and not hits and not any(known_key(k) for k in all_keys):
+            # Absent from this scope may still be a real key elsewhere: check all evidence.
+            path = str(getattr(database, 'path', id(database)))
+            everywhere = set(_cached(('stats', path, _fingerprint(c), 'all', True),
+                                     lambda: _stat_index(c, 'all', True))[0])
+            if not any(known_key(k) for k in everywhere):
+                close = difflib.get_close_matches(query.strip().casefold().replace(' ', '_'),
+                                                  sorted({k.casefold() for k in everywhere}), n=5, cutoff=0.6)
+                unknown = {'stat_key_status': 'not_recorded', 'close_matches': close,
+                           'stat_key_note': (f'No recorded stat key matches {query.strip()!r} in any scope. It may be '
+                                             'misspelled or absent from every source. Call list_item_stats for the recorded keys.')}
+        return hits, matched_keys, unknown
+
+    with database.transaction() as c:
+        c.execute('BEGIN')
+        key = ('search', str(getattr(database, 'path', id(database))), _fingerprint(c), stat, effect,
+               max_required_level, min_value, max_value, scope, include_classic)
+        hits, matched_keys, unknown = _cached(key, lambda: scan(c))
         ids = sorted(hits)[offset:offset+limit]
-        for item_id in ids:
-            if not hits[item_id]['name']:
-                row = c.execute('SELECT name FROM selected_item_names WHERE item_id=?', (item_id,)).fetchone()
+        records = [copy.deepcopy(hits[i]) for i in ids]
+        for item in records:
+            if not item['name']:
+                row = c.execute('SELECT name FROM selected_item_names WHERE item_id=?', (item['item_id'],)).fetchone()
                 if row:
-                    hits[item_id]['name'] = row[0]
-    return dict(records=[hits[i] for i in ids], total=len(hits), stat_keys=sorted(matched_keys), limit=limit, offset=offset,
+                    item['name'] = row[0]
+    return dict(**(unknown or {}), records=records, total=len(hits), stat_keys=sorted(matched_keys), limit=limit, offset=offset,
                 next_offset=offset+limit if offset+limit<len(hits) else None, scope=scope, include_classic=include_classic,
                 interpretation='One item per ID, one matching example per origin. Numeric stats retain their native units. '
                 'Text matches are leads: read the wording for duration, conditions and beneficiary. Exact-link stats apply to that variant. '

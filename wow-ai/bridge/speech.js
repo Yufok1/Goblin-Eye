@@ -5,6 +5,7 @@ const {spawn} = require('child_process');
 const {randomUUID}=require('crypto');
 const {splitSummary} = require('./protocol');
 const Storage = require('./runtime-storage');
+const Files = require('./fs-retry');
 const DEFAULTS = {enabled:false, mode:'summary', volume:70, rate:0, voice:'',profile:'desktop'};
 // Neural character profiles use local references; Desktop uses Windows speech.
 const PRESETS = {orc:{profile:'orc',rate:0},goblin:{profile:'goblin',rate:0},desktop:{profile:'desktop',rate:0}};
@@ -67,7 +68,7 @@ class SpeechManager {
    if(typeof value!=='string'||value.length>120||/[\x00-\x1f]/.test(value))throw Error('Invalid Windows voice name.');
    next.voice=value==='default'?'':value;next.profile='desktop';
   } else throw Error('Unknown voice setting.');
-  const tmp=this.file+'.tmp'; fs.writeFileSync(tmp,JSON.stringify(next,null,2)); fs.renameSync(tmp,this.file);
+  const tmp=this.file+'.tmp'; fs.writeFileSync(tmp,JSON.stringify(next,null,2)); Files.renameSync(tmp,this.file);
   const switched=next.profile!==this.settings.profile;
   this.settings=next; this.error=''; if(op==='off'||(switched&&next.profile==='desktop'))this.stop(); else if(switched&&this.active)this.cancel();else this.changed();
   if(op==='character'&&this.neural?.prewarm===true&&next.profile!=='desktop')this.warm();

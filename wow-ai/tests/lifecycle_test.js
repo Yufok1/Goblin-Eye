@@ -39,7 +39,13 @@ function fixture(t,parallel=1,delay=60000){
  execFileSync(process.execPath,[path.join(root,'install-slots.js')],{cwd:root,env,windowsHide:true});
  const children=[];
  function kill(child){if(child.exitCode!==null||child.signalCode!==null)return;
-  if(process.platform==='win32')killTree(child);
+  if(process.platform==='win32'){
+   // A power cut stops the bridge before it can observe its agent exiting.
+   // taskkill /T may end the agent first, which the bridge would record as an error.
+   try{child.kill('SIGKILL');}catch{killTree(child);}
+   try{for(const id of fs.readFileSync(path.join(root,'pids.txt'),'utf8').trim().split('\n')){
+    try{execFileSync('taskkill',['/pid',id.trim(),'/T','/F'],{windowsHide:true,stdio:'ignore'});}catch{}}}catch{}
+  }
   else {
    try{process.kill(-child.pid,'SIGKILL');}catch{child.kill('SIGKILL');}
    // Agent runs have their own process groups. A simulated PC power cut stops
@@ -47,7 +53,13 @@ function fixture(t,parallel=1,delay=60000){
    try{for(const id of fs.readFileSync(path.join(root,'pids.txt'),'utf8').trim().split('\n')){try{process.kill(-Number(id),'SIGKILL');}catch{}}}catch{}
   }
  }
- t.after(()=>{for(const child of children)kill(child);});
+ t.after(async()=>{
+  for(const child of children)kill(child);
+  for(const child of children)if(child.exitCode===null&&child.signalCode===null)
+   await Promise.race([new Promise(resolve=>child.once('exit',resolve)),pause(5000)]);
+  // Each fixture is a copy of the bridge; keep only failed ones on request.
+  if(!process.env.KEEP_LIFECYCLE_TMP)try{fs.rmSync(root,{recursive:true,force:true,maxRetries:20,retryDelay:100});}catch{}
+ });
  const state=()=>read(path.join(root,'state.json'),{});
  const starts=()=>{try{return fs.readFileSync(path.join(root,'starts.txt'),'utf8').trim().split('\n').length;}catch{return 0;}};
  const inbox=()=>{try{return fs.readFileSync(cfg.inboxFile,'utf8');}catch{return '';}};

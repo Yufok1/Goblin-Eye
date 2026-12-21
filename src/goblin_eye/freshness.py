@@ -17,13 +17,15 @@ def _state(observed_at, observed_date, imported_at, count, stale_hours):
 
 def evidence_freshness(connection, local_market, stale_hours):
     prices = {}
-    # One indexed probe per capture avoids scanning and sorting every retained
-    # price point (including its large payload) merely to report freshness.
+    # An indexed probe per historical capture can still mean thousands of disk
+    # seeks. Probe only when the capture changed outside the batch importer.
     for row in connection.execute("""WITH priced_captures AS MATERIALIZED (
-            SELECT h.*, (SELECT p.observed_date FROM market_price_points p
+            SELECT h.market_id,h.source_id,h.granularity,h.observed_at,h.retrieved_at,
+                CASE WHEN d.capture_id IS NOT NULL THEN d.price_date
+                ELSE (SELECT p.observed_date FROM market_price_points p
                 WHERE p.capture_id=h.id AND (p.minimum_copper IS NOT NULL OR p.median_copper IS NOT NULL)
-                ORDER BY p.observed_date DESC LIMIT 1) price_date
-            FROM market_captures h
+                ORDER BY p.observed_date DESC LIMIT 1) END price_date
+            FROM market_captures h LEFT JOIN capture_health_dates d ON d.capture_id=h.id
         ) SELECT m.market_key,s.source_key,
             MAX(CASE WHEN h.granularity IN ('scan','source_table') THEN h.observed_at END) observed_at,
             MAX(h.price_date) observed_date,MAX(h.retrieved_at) imported_at,COUNT(*) count
@@ -36,22 +38,13 @@ def evidence_freshness(connection, local_market, stale_hours):
     # A modern capture already supplies this state. Only aggregate legacy daily
     # rows for source/market pairs that have no priced capture; never sort all
     # historical daily rows again on every health request.
-    pairs = connection.execute("""WITH pairs AS MATERIALIZED (
-            SELECT DISTINCT source_id,market_id FROM price_observations
-        ) SELECT p.source_id,p.market_id,m.market_key,s.source_key FROM pairs p
-            JOIN markets m ON m.id=p.market_id JOIN sources s ON s.id=p.source_id""").fetchall()
-    for pair in pairs:
-        key = (pair['market_key'], pair['source_key'])
-        if key in prices:
-            continue
-        row = connection.execute("""SELECT MAX(observed_date) observed_date,
-            MAX(imported_at) imported_at,COUNT(*) count FROM price_observations
-            WHERE source_id=? AND market_id=?
-            AND (current_min_unit_copper IS NOT NULL OR daily_min_unit_copper IS NOT NULL)""",
-            (pair['source_id'], pair['market_id'])).fetchone()
-        if not row['count']:
-            continue
-        prices[key] = _state(None, row['observed_date'], row['imported_at'], row['count'], stale_hours)
+    for row in connection.execute("""SELECT m.market_key,s.source_key,
+            MAX(p.observed_date) observed_date,MAX(p.imported_at) imported_at,SUM(p.records) count
+            FROM price_health_counts p JOIN markets m ON m.id=p.market_id
+            JOIN sources s ON s.id=p.source_id WHERE p.priced=1 GROUP BY p.source_id,p.market_id"""):
+        key = (row['market_key'], row['source_key'])
+        if key not in prices:
+            prices[key] = _state(None, row['observed_date'], row['imported_at'], row['count'], stale_hours)
     listing_scans = []
     for row in connection.execute("""SELECT s.source_key,MAX(sn.captured_at) observed_at,
             MAX(sn.imported_at) imported_at,COUNT(*) count,

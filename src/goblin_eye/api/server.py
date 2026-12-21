@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from http import HTTPStatus
+import errno
 from concurrent.futures import Future
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -14,6 +15,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from goblin_eye.config import Settings
+from goblin_eye import diagnostics
 from goblin_eye.ingestion import AHLedgerWatcher, AuctionatorWatcher, discover_auctionator_files
 from goblin_eye.ingestion.professiondb import ProfessionDBWatcher
 from goblin_eye.ingestion.foreverguide import ForeverGuideWatcher
@@ -290,7 +292,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/documents":
             query = parse_qs(parsed.query)
-            self._json(service.documents(query.get("source_key", [None])[0], int(query.get("limit", ["100"])[0])))
+            self._json(service.documents(query.get("source_key", [None])[0], int(query.get("limit", ["100"])[0]),
+                                         int(query.get("offset", ["0"])[0])))
             return
         if path.startswith("/api/documents/"):
             try:
@@ -337,20 +340,36 @@ class RequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-def prepare_alts_export(database: Database, settings: Settings) -> None:
+def prepare_alts_export(database: Database, settings: Settings, *, periodic=False) -> None:
     if settings.auto_import_alts_forever:
         from goblin_eye.ingestion.item_export_setup import ensure_item_exports
+        diagnostics.event('compatibility_check', periodic=periodic)
         try:
             exports=ensure_item_exports(PROJECT_ROOT,settings.alts_forever_paths)
+            diagnostics.event('compatibility_result', installations=len(exports),
+                              repaired=sum(int(e['changed']) for e in exports))
+            if not exports and settings.alts_forever_paths:
+                raise ValueError('Alts Forever manifest missing for the configured save. Check the installation path.')
             if exports:
                 from datetime import datetime, timezone
+                with database.transaction() as c:
+                    previous = c.execute("SELECT last_error FROM sources WHERE source_key='local-alts-forever-export'").fetchone()
+                if periodic and not any(row['changed'] for row in exports) and previous and not previous[0]:
+                    return
                 with database.write_transaction() as c:
                     c.execute('''INSERT INTO sources(source_key,name,source_type,trust_rank,last_success_at,notes)
                         VALUES ('local-alts-forever-export','Alts numeric export setup','local_configuration',1,?,?)
                         ON CONFLICT(source_key) DO UPDATE SET last_error=NULL,last_success_at=excluded.last_success_at,notes=excluded.notes''',
-                        (datetime.now(timezone.utc).isoformat(),'Owned export installed in '+str(len(exports))+' inspected Alts installations. Use /reload to load the exporter, then /reload again or log out to save the capture. Check the latest character preflight for coverage.'))
+                        (datetime.now(timezone.utc).isoformat(),'Verified exporter files in '+str(len(exports))+' Alts installations. After a repair, /reload to load the exporter, then /reload again or log out to save the capture. Check character export times separately.'))
+                if previous and previous[0]:
+                    diagnostics.event('export_setup_recovered')
         except (OSError,ValueError) as error:
+            diagnostics.event('compatibility_failed', reason=diagnostics.reason(error))
             import logging
+            with database.transaction() as c:
+                previous = c.execute("SELECT last_error FROM sources WHERE source_key='local-alts-forever-export'").fetchone()
+            if previous and previous[0] == str(error):
+                return
             logging.warning('Alts Forever numeric export setup failed: %s',error)
             with database.write_transaction() as c:
                 c.execute('''INSERT INTO sources(source_key,name,source_type,trust_rank,last_error)
@@ -358,12 +377,33 @@ def prepare_alts_export(database: Database, settings: Settings) -> None:
                     ON CONFLICT(source_key) DO UPDATE SET last_error=excluded.last_error''',(str(error),))
 
 
-def serve(database: Database, settings: Settings) -> None:
-    prepare_alts_export(database, settings)
+def log_directory(database: Database) -> Path:
+    """Keep diagnostics next to the database in use, so a test or alternate
+    database never writes into the project's own logs."""
+    project_data = (PROJECT_ROOT / 'data').resolve()
+    parent = Path(database.path).resolve().parent
+    if parent == project_data or project_data in parent.parents:
+        return project_data / 'logs'
+    return parent / 'logs'
+
+
+def serve(database: Database, settings: Settings, *, replaced=lambda: False, open_browser=False) -> None:
     RequestHandler.database = database
     RequestHandler.settings = settings
     RequestHandler.static_roots = (PROJECT_ROOT / "web" / "dist", PROJECT_ROOT / "web" / "public")
-    server = LocalHTTPServer((settings.host, settings.port), RequestHandler)
+    try:
+        server = LocalHTTPServer((settings.host, settings.port), RequestHandler)
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE or getattr(error, 'winerror', None) == 10048:
+            raise ValueError(f'Port {settings.port} is in use by another listener. '
+                             'Close it or change the port in config.json.') from error
+        raise
+    diagnostics.start(log_directory(database))
+    diagnostics.source_baseline(database)
+    if settings.prune_superseded_research:
+        from goblin_eye.retention import prune_in_background
+        prune_in_background(database)
+    prepare_alts_export(database, settings)
     from goblin_eye.ingestion.bounded import WATCHERS
     WATCHERS.clear()
     watcher = None
@@ -391,11 +431,13 @@ def serve(database: Database, settings: Settings) -> None:
         official_watcher.start()
         static_watchers.append(official_watcher)
     if settings.auto_import_alts_forever:
-        alts_watcher = AltsForeverWatcher(database, settings.alts_forever_paths, settings.watch_interval_seconds)
+        alts_watcher = AltsForeverWatcher(database, settings.alts_forever_paths, settings.watch_interval_seconds,
+            check_export=lambda: prepare_alts_export(database, settings, periodic=True))
         alts_watcher.start()
     if settings.auto_import_ahledger_scans:
         local_ahledger_watcher = LocalAHLedgerWatcher(database,settings.ahledger_scan_paths,settings.watch_interval_seconds)
         local_ahledger_watcher.economic_period = settings.economic_period
+        local_ahledger_watcher.history_limit = settings.local_scan_history_limit
         local_ahledger_watcher.start()
     if settings.auto_import_foreverguide:
         foreverguide_watcher = ForeverGuideWatcher(database, settings.foreverguide_paths)
@@ -410,19 +452,30 @@ def serve(database: Database, settings: Settings) -> None:
             settings.watch_interval_seconds,
         )
         watcher.adapter.economic_period = settings.economic_period
+        watcher.adapter.history_limit = settings.local_scan_history_limit
         watcher.start()
     if settings.auto_sync_ahledger:
         ahledger_watcher = AHLedgerWatcher(database, settings.external_refresh_minutes)
         ahledger_watcher.adapter.economic_period = settings.economic_period
         ahledger_watcher.start()
-    print(f"{settings.display_name} running at http://{settings.host}:{settings.port}")
-    print("Every in-game action remains manual. Press Ctrl+C to stop.")
+    url = f"http://{settings.host}:{settings.port}/"
+    print(f"{settings.display_name} running at {url}")
+    print("Leave this window open while using Goblin Eye. Press Ctrl+C to stop.")
     try:
         # Keep WAL open between requests and watcher passes. Otherwise the
         # last connection can take an exclusive lock for checkpoint/cleanup.
         with closing(database.connect()) as anchor:
             anchor.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchall()
-            server.serve_forever()
+            if open_browser and not replaced():
+                import webbrowser
+                try:
+                    webbrowser.open(url)
+                except (OSError, webbrowser.Error):
+                    print(f"Open {url} in your browser.")
+            server.timeout = 0.25
+            while not replaced():
+                server.handle_request()
+            print("Another Goblin Eye launch requested a restart. Closing this dashboard.")
     except KeyboardInterrupt:
         pass
     finally:
@@ -441,3 +494,5 @@ def serve(database: Database, settings: Settings) -> None:
         if alts_watcher:
             alts_watcher.stop()
         server.server_close()
+        diagnostics.event('dashboard_stop')
+        diagnostics.stop()

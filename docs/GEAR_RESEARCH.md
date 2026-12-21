@@ -5,19 +5,20 @@ retrieve equipment, item stats or quest completion.
 
 ## Exact item variants
 
-At dashboard startup, Goblin Eye installs its small, owned
-`integrations/alts-forever/GoblinEyeExport.lua` extension into the existing
-Alts Forever folder and appends it to both supported manifests when present:
+At dashboard startup and about once a minute while Alts imports are enabled,
+Goblin Eye checks the installed addon. It installs or repairs its own
+`integrations/alts-forever/GoblinEyeExport.lua` extension in the existing
+Alts Forever folder and adds it to both supported manifests when present,
 `AltsForever_Camelot.toc` (Forever's edition-specific manifest) and
 `AltsForever.toc` (the generic manifest). It checks the inspected
 Forever interface and scanner contracts first. Original files are backed up
 under `data/addon-backups`. Setup errors appear in source health. No additional
 addon, external catalog, or model download is required.
 
-Reviewed Alts releases are 0.10.0, 0.13.0, 0.16.0, 1.0.1, 1.7.0, 1.8.0, 1.9.1, 1.13.0, 1.13.1, 1.14.3, 1.15.0, 1.16.0, 1.16.1 and 1.17.0.
+Reviewed Alts releases are 0.10.0, 0.13.0, 0.16.0, 1.0.1, 1.7.0, 1.8.0, 1.9.1, 1.13.0, 1.13.1, 1.14.3, 1.15.0, 1.16.0, 1.16.1, 1.17.0, 1.19.1, 1.20.0 and 1.20.1.
 The container wrapper forwards the variant-links argument in reviewed releases that use it. Setup also checks the
 saved schema, scanner signatures and both manifests before writing files;
-a new release with identical Lua, XML and manifest contents to a reviewed 1.16.x or 1.17.0 package can reuse that review. The comparison ignores the manifest version and Goblin Eye’s own export entry. The 1.17.0 review applies to the inspected package fingerprint. Changed code in a new release requires review.
+a new release with identical Lua, XML and manifest contents to a fingerprinted package can reuse that review. The comparison ignores the manifest version and Goblin Eye’s own export entry. Reviews from 1.17.0 onward apply only to the inspected package fingerprints. Changed code in a new release requires review.
 
 After setup, use `/reload` on the character to load the changed manifest, or
 log in normally on the next WoW launch. Equipped
@@ -25,8 +26,23 @@ and bag items are captured automatically during Alts' normal scans; hovering
 each item, opening its tooltip, or issuing a manual rescan is not required.
 Once the gear scan finishes, WoW persists SavedVariables on logout or the next `/reload`; those ordinary saves
 import automatically while the dashboard runs. CurseForge may replace the TOC
-on an update; the next dashboard startup checks and restores the extension.
+on an update. The running dashboard can restore it for a reviewed package.
 If Alts' scanner contract changes, setup refuses the patch until reviewed.
+
+Check **Source health** for the Alts export setup result, then open the character.
+Setup success verifies the installed files. The next character save confirms
+whether the exporter ran. A fresh base save can still contain an older sheet.
+The exporter records Alts' update time and whether the current session completed
+both captures. It avoids reading equipment or character stats during logout,
+when those fields may already be empty. Pending or incomplete observations
+remain unconfirmed. For older saves without session markers, a base update
+later than a capture leaves that capture unconfirmed.
+
+Read `export_freshness` and `research_preflight` before using stats. All 19
+exported slots must match the base gear by slot and full item string. On
+mismatch the base links remain available without the old slot timestamps or
+empty flags. The historical sheet retains its own capture time and build.
+The roster and detail view warn when current equipment comparisons are blocked.
 
 The extension observes links already encountered through Alts' gear scans,
 container scans, item scoring, or ordinary item tooltips. It uses the client

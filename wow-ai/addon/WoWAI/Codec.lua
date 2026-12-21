@@ -13,6 +13,39 @@ local C = WoWAI_Codec
 C.MAGIC1, C.MAGIC2 = 0xC7, 0x1A
 C.BITS = 3
 C.MAX_PAYLOAD = 3200
+C.MAX_PROMPT = 256 * 1024 -- UTF-8 bytes after link expansion
+C.MAX_RECORD = C.MAX_PROMPT + 32 * 1024
+
+function C.Prefix(text, limit)
+	while limit > 0 and limit < #text and text:byte(limit + 1) >= 128 and text:byte(limit + 1) < 192 do
+		limit = limit - 1
+	end
+	return text:sub(1, limit)
+end
+
+-- Escape field separators so an older bridge cannot dispatch an individual
+-- fragment as a request. Each frame is decoded as UTF-8 before reassembly.
+function C.Fragment(id, record)
+	local wire = record:gsub("~", "~~"):gsub("\31", "~f")
+	local a, b = 1, 0
+	for i = 1, #wire do
+		a = (a + wire:byte(i)) % 65521
+		b = (b + a) % 65521
+	end
+	local frames, first = {}, 1
+	while first <= #wire do
+		local last = math.min(#wire, first + C.MAX_PAYLOAD - 81)
+		while last < #wire and wire:byte(last + 1) >= 128 and wire:byte(last + 1) < 192 do
+			last = last - 1
+		end
+		if last < first then error("Invalid UTF-8 in WoWAI record") end
+		frames[#frames + 1] = wire:sub(first, last)
+		first = last + 1
+	end
+	local prefix = string.format("!WA1:%d:%d:%d:%d:%d:", id, #wire, a, b, #frames)
+	for i, part in ipairs(frames) do frames[i] = prefix .. i .. ":" .. part end
+	return frames
+end
 
 function C.Fletcher16(bytes, from, to)
 	local s1, s2 = 0, 0

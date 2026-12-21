@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const protocol = require('../bridge/protocol');
 const { lua, lauxlib, lualib, to_luastring, to_jsstring } = require('fengari');
 
 const ADDON = path.join(__dirname, '..', 'addon', 'WoWAI');
@@ -111,18 +112,39 @@ test('Sync applies a new version once, starts navigation, ignores stale versions
   assert.equal(vm.evaluate('WoWAIMapDB.nav'), null);
 });
 
-test('a new route does not take over a route the player is already following', () => {
+test('a newly drawn route takes the arrow even mid-route; a redraw of the same route leaves it alone', () => {
   const vm = newVM();
   vm.run(`WoWAIMap.Sync(${LAYER})`);
   vm.run('SlashCmdList.WOWAIMAP("nav mining 2")');
   vm.run(`local m = ${LAYER}; m.version = 2; m.layers[2] = { name = "quests", title = "Westfall", ordered = true, loop = false,
     points = { { 1432, 10, 10, "1. Talk", "quest" }, { 1432, 20, 20, "2. Kill", "kill" } } }; WoWAIMap.Sync(m)`);
-  assert.equal(vm.evaluate('WoWAIMapDB.nav.layer'), 'mining');
+  assert.equal(vm.evaluate('WoWAIMapDB.nav.layer'), 'quests');
+  assert.equal(vm.evaluate('WoWAIMapDB.nav.index'), '1');
+  // Same layers again under a newer version: nothing changed, so the player's place stays.
+  vm.run('SlashCmdList.WOWAIMAP("nav quests 2")');
+  vm.run(`local m = ${LAYER}; m.version = 3; m.layers[2] = { name = "quests", title = "Westfall", ordered = true, loop = false,
+    points = { { 1432, 10, 10, "1. Talk", "quest" }, { 1432, 20, 20, "2. Kill", "kill" } } }; WoWAIMap.Sync(m)`);
+  assert.equal(vm.evaluate('WoWAIMapDB.nav.layer'), 'quests');
   assert.equal(vm.evaluate('WoWAIMapDB.nav.index'), '2');
-  // With nothing being followed, the next route starts by itself.
+  // With nothing being followed, a changed route starts by itself.
   vm.run('SlashCmdList.WOWAIMAP("stop")');
-  vm.run(`local m = ${LAYER}; m.version = 3; m.layers[1].points[1][4] = "1. Rich Copper"; WoWAIMap.Sync(m)`);
+  vm.run(`local m = ${LAYER}; m.version = 4; m.layers[1].points[1][4] = "1. Rich Copper"; WoWAIMap.Sync(m)`);
   assert.equal(vm.evaluate('WoWAIMapDB.nav.layer'), 'mining');
+  assert.equal(vm.evaluate('WoWAIMapDB.nav.index'), '1');
+});
+
+test('a reset that removes the followed route hands the arrow to the route that is left', () => {
+  const vm = newVM();
+  // The Hyjal case: following an old route, a new one arrives beside it, then a
+  // reset keeps only the new one, unchanged from the update before.
+  const quests = `{ name = "quests", title = "Westfall", ordered = true, loop = false,
+    points = { { 1432, 10, 10, "1. Talk", "quest" }, { 1432, 20, 20, "2. Kill", "kill" } } }`;
+  vm.run(`WoWAIMap.Sync(${LAYER})`);
+  vm.run('SlashCmdList.WOWAIMAP("nav mining 3")');
+  vm.run(`local m = ${LAYER}; m.version = 2; m.layers[2] = ${quests}; WoWAIMap.Sync(m)`);
+  vm.run('SlashCmdList.WOWAIMAP("nav mining 3")'); // the player went back to the old route
+  vm.run(`WoWAIMap.Sync({ epoch = "e1", version = 3, layers = { ${quests} } })`);
+  assert.equal(vm.evaluate('WoWAIMapDB.nav.layer'), 'quests');
   assert.equal(vm.evaluate('WoWAIMapDB.nav.index'), '1');
 });
 
@@ -172,6 +194,74 @@ test('navigator shows yards and bearing, and advances on arrival', () => {
   // Elsewhere with no position: says so instead of pointing.
   vm.run('STUB.playerMap = 999; WoWAIMap.UpdateNavigator()');
   assert.equal(vm.evaluate('WoWAINavigator.text.text'), 'no position here');
+});
+
+test('quest stops carry instructions from the bridge and advance on the matching quest signal', () => {
+  const vm = newVM();
+  const map = protocol.newMap('quests');
+  const points = [
+    { advance: 'pickup', questID: 123 },
+    { advance: 'objective', questID: 123, objectiveIndex: 2, instructions: 'Search the crates.' },
+    { advance: 'turnin', questID: 123 },
+    { advance: 'manual' },
+  ].map((p, i) => ({ m: 1432, x: 50, y: 50, label: 'Stop ' + (i + 1), ...p }));
+  function sync() {
+    protocol.applyMapCommands(map, [{ op: 'set', layer: 'route', ordered: true, points }]);
+    vm.run(protocol.luaTable('RouteSlot', [], { map }) + '\nWoWAIMap.Sync(RouteSlot.map)');
+  }
+  vm.run(`
+    STUB.posX, STUB.posY = 0.5, 0.5
+    have = 2
+    C_QuestLog = {
+      IsOnQuest = function(id) return accepted and id == 123 end,
+      GetQuestObjectives = function(id)
+        return { { finished = true }, { numFulfilled = have, numRequired = 4, finished = have == 4 } }
+      end,
+    }
+    function GameTooltip:ClearLines() self.lines = {} end
+    function GameTooltip:AddLine(line) table.insert(self.lines, line) end
+  `);
+  sync();
+  const index = () => vm.num('WoWAIMapDB.nav.index');
+  assert.equal(index(), 1, 'standing at the pickup does not advance');
+  vm.run('accepted = true; STUB.FireEvent("QUEST_LOG_UPDATE"); WoWAIMap.UpdateNavigator()');
+  assert.equal(index(), 2);
+  vm.run('WoWAINavigator.scripts.OnEnter(WoWAINavigator)');
+  const tooltip = () => vm.evaluate('table.concat(GameTooltip.lines, " ")');
+  assert.match(tooltip(), /Search the crates.*2\/4/);
+  points[1].instructions = 'Search inside the building.';
+  sync();
+  assert.equal(index(), 2, 'adding instructions to an active route preserves the current stop');
+  assert.match(tooltip(), /Search inside the building/);
+  vm.run('have = 3; STUB.FireEvent("QUEST_LOG_UPDATE")');
+  assert.match(tooltip(), /3\/4/);
+  vm.run('have = 4; STUB.FireEvent("QUEST_LOG_UPDATE"); WoWAIMap.UpdateNavigator()');
+  assert.equal(index(), 3);
+  assert.match(tooltip(), /3\/4  Stop 3/);
+  vm.run('accepted = false; STUB.FireEvent("QUEST_LOG_UPDATE"); STUB.FireEvent("QUEST_TURNED_IN", 99)');
+  assert.equal(index(), 3);
+  vm.run('STUB.FireEvent("QUEST_TURNED_IN", 123); WoWAIMap.UpdateNavigator()');
+  assert.equal(index(), 4);
+  assert.match(tooltip(), /Right-click when done/);
+  vm.run('WoWAINavigator.scripts.OnMouseUp(WoWAINavigator, "RightButton")');
+  assert.equal(vm.evaluate('WoWAIMapDB.nav'), null);
+});
+
+test('missing quest data or malformed tracking rules leave the stop available to skip', () => {
+  const vm = newVM();
+  const map = protocol.newMap('missing');
+  const command = { op: 'set', layer: 'quests', ordered: true, points: [
+    { m: 1432, x: 50, y: 50, label: 'First', advance: 'objective', questID: 123, objectiveIndex: 1 },
+    { m: 1432, x: 50, y: 50, label: 'Second', advance: 'objective', questID: 123 },
+  ] };
+  const result = protocol.applyMapCommands(map, [command]);
+  assert.match(result.notes.join(' '), /manual/);
+  vm.run('STUB.posX, STUB.posY = 0.5, 0.5; C_QuestLog = nil');
+  vm.run(protocol.luaTable('RouteSlot', [], { map }) + '\nWoWAIMap.Sync(RouteSlot.map)');
+  vm.run('STUB.FireEvent("QUEST_LOG_UPDATE")');
+  assert.equal(vm.num('WoWAIMapDB.nav.index'), 1);
+  vm.run('WoWAIMap.Step(1)');
+  assert.equal(vm.num('WoWAIMapDB.nav.index'), 2);
 });
 
 test('herb/ore nodes toggle and follow the gathering skill', () => {

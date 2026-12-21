@@ -83,6 +83,13 @@ C_QuestLog.GetQuestObjectives=function(id)
  if id==1002 then return {} end
  return {{text="Collect things: 2/5",type="item",numFulfilled=2,numRequired=5,finished=false}}
 end
+-- The legacy log confirms quest 1002 (log index 3) has no objectives.
+GetQuestLogTitle=function(index)
+ local row=questRows[index]
+ if row and not row.isHeader then return row.title,row.legacyLevel or row.level,nil,false,false,nil,0,row.questID end
+end
+GetNumQuestLeaderBoards=function(index) return index==3 and 0 or 1 end
+GetQuestLogLeaderBoard=function(i,index) return "Legacy things: 1/4","item",false end
 local mapX=0.42
 C_Map={GetBestMapForUnit=function() return 123 end,
  GetPlayerMapPosition=function() return {GetXY=function() return mapX,0.63 end} end}
@@ -103,6 +110,7 @@ local function loadAddon(...)
 const checks = `
 end
 loadAddon("AltsForever",ns)
+ns.On("PLAYER_LOGOUT",function() ns.char.updated=time() end)
 events.PLAYER_LOGIN()
 ns.char.gear[7]=one
 assert(ns.ScanGear(ns.char)==false)
@@ -137,8 +145,12 @@ assert(ns.db.goblinEye.items[key4]==nil)
 combat=false; clock=3
 tooltipHook(ItemRefTooltip,{lines={{leftText="Observed preview item"}}})
 assert(ns.db.goblinEye.items[key4],"ordinary tooltip may record unequipped preview")
-complete=false; ns.char.goblinEyeGear=nil
-assert(ns.ScanGear(ns.char)==true and ns.char.goblinEyeGear==nil,"incomplete scan cannot establish empty slots")
+complete=false
+local priorGear=ns.char.goblinEyeGear
+assert(ns.ScanGear(ns.char)==true and ns.char.goblinEyeGear==priorGear,"retain the original gear observation")
+events.PLAYER_LOGOUT()
+assert(ns.char.goblinEyeSave.gear==false,"an incomplete scan must invalidate inherited coverage")
+complete=true
 -- Automatic work paused during lockdown must resume without hover/equipment input.
 local five=link(5003,1)
 cached[5003]=true
@@ -170,13 +182,29 @@ assert(#ns.char.goblinEyeQuestLog.entries==2,"headers excluded")
 assert(ns.char.goblinEyeQuestLog.entries[1].objectives.records[1].numFulfilled==2)
 assert(ns.char.goblinEyeQuestLog.entries[1].readyForTurnIn==false)
 assert(ns.char.goblinEyeQuestLog.entries[2].readyForTurnIn==true)
+assert(ns.char.goblinEyeQuestLog.entries[2].objectives.status=="recorded" and ns.char.goblinEyeQuestLog.entries[2].objectives.reportedCount==0,"game-confirmed empty objectives")
+assert(ns.char.goblinEyeQuestLog.entries[1].level==8)
 assert(ns.char.goblinEyeLocation.x==0.42)
 mapX=0.75; events.QUEST_LOG_UPDATE(); flush()
 assert(ns.char.goblinEyeLocation.x==0.42,"quest events must not track movement")
+local priorSheet=ns.char.goblinEyeCharacter
+events.PLAYER_EQUIPMENT_CHANGED()
 events.PLAYER_LOGOUT()
+assert(ns.char.goblinEyeCharacter==priorSheet,"never read zeroed stats during logout")
+assert(ns.char.goblinEyeSave.gear and not ns.char.goblinEyeSave.sheet,"pending update stays unconfirmed")
 assert(ns.char.goblinEyeLocation.x==0.75,"save refreshes the starting point")
+flush()
+events.PLAYER_LOGOUT()
+assert(ns.char.goblinEyeSave.sheet and ns.char.goblinEyeSave.baseUpdated==ns.char.updated,"save witnesses a completed sheet and base timestamp")
+-- An Alts cache retry can change links without PLAYER_EQUIPMENT_CHANGED.
+local oldSheet=ns.char.goblinEyeCharacter
+ns.ScanGear(ns.char)
+flush()
+events.PLAYER_LOGOUT()
+assert(ns.char.goblinEyeSave.sheet and ns.char.goblinEyeCharacter~=oldSheet,"late gear scan must refresh sheet")
 local oldLog=ns.char.goblinEyeQuestLog
-combat=true; events.PLAYER_LOGOUT()
+combat=true; events.PLAYER_EQUIPMENT_CHANGED(); events.PLAYER_LOGOUT()
+assert(not ns.char.goblinEyeSave.sheet,"deferred sheet is not current")
 assert(ns.char.goblinEyeQuestLog==oldLog,"lockdown retains earlier capture and timestamp")
 combat=false
 C_QuestLog.ReadyForTurnIn=function() return secretValue end
@@ -184,7 +212,23 @@ C_QuestLog.GetQuestObjectives=function() return nil end
 events.QUEST_LOG_UPDATE(); flush()
 assert(ns.char.goblinEyeQuestLog.status=="partial")
 assert(ns.char.goblinEyeQuestLog.entries[1].readyForTurnIn==nil,"secret readiness is unknown")
-assert(ns.char.goblinEyeQuestLog.entries[1].objectives.status=="not_recorded")
+assert(ns.char.goblinEyeQuestLog.entries[1].objectives.source=="legacy_leaderboard","missing objectives use the legacy log")
+-- Clients that return level 0 and empty objective tables fall back to the legacy log.
+C_QuestLog.ReadyForTurnIn=function(id) return id==1002 end
+C_QuestLog.GetQuestObjectives=function() return {} end
+questRows[2].level=0; questRows[2].legacyLevel=8; questRows[3].level=0; questRows[3].legacyLevel=0
+events.QUEST_LOG_UPDATE(); flush()
+local q=ns.char.goblinEyeQuestLog.entries
+assert(q[1].level==8,"legacy level replaces level 0")
+assert(q[2].level==nil,"level 0 is unknown")
+assert(q[1].objectives.source=="legacy_leaderboard" and q[1].objectives.records[1].text=="Legacy things: 1/4")
+assert(q[1].objectives.records[1].numFulfilled==nil,"leaderboard text is not parsed into counts")
+assert(ns.char.goblinEyeQuestLog.status=="recorded")
+GetNumQuestLeaderBoards=nil
+events.QUEST_LOG_UPDATE(); flush()
+assert(ns.char.goblinEyeQuestLog.entries[1].objectives.status=="not_recorded","empty table without a game count is unknown")
+assert(ns.char.goblinEyeQuestLog.status=="partial")
+GetQuestLogTitle=nil
 C_QuestLog.GetNumQuestLogEntries=function() return 0,0 end
 events.QUEST_REMOVED(); flush()
 assert(ns.char.goblinEyeQuestLog.status=="recorded" and #ns.char.goblinEyeQuestLog.entries==0,"removed quests replace the log")
@@ -203,6 +247,13 @@ events.UNIT_STATS("target"); flush()
 assert(ns.char.goblinEyeCharacter==before,"ignore other units")
 events.UNIT_STATS("player"); flush()
 assert(ns.char.goblinEyeCharacter.stats.spell_hit_modifier_percent==nil,"secret character stats stay unknown")
+local diagnostics=ns.char.goblinEyeSave.diagnostics
+assert(diagnostics.item_retry>0 and diagnostics.item_exhausted>0 and diagnostics.item_recovered>0)
+assert(diagnostics.gear_incomplete>0 and diagnostics.gear_ok>0 and diagnostics.sheet_pending>0)
+assert(diagnostics.save_ok>0 and diagnostics.quest_log_incomplete>0)
+for key,value in pairs(diagnostics) do
+ assert(type(value)=="number" and value>=0 and key:match("^[a-z_]+$"),"only bounded outcome counts in diagnostics")
+end
 local function serialize(v)
  if type(v)=="table" then
   local out={}; for k,x in pairs(v) do out[#out+1]="["..serialize(k).."]="..serialize(x) end

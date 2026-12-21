@@ -20,7 +20,7 @@ local ADDON_NAME = ...
 local WoWAI = {}
 _G.WoWAI = WoWAI
 local Codec = WoWAI_Codec
-local ADDON_BUILD = "8e29fb1d20ee"
+local ADDON_BUILD = "e0ea51072923"
 
 local DEFAULT_CWD = "" -- empty = the bridge's configured defaultCwd
 local MAX_HISTORY = 200
@@ -150,7 +150,7 @@ end
 -- First few words of a message, as a chat title.
 local function AutoTitle(text)
 	local words = {}
-	for w in tostring(text or ""):gmatch("%S+") do
+	for w in Codec.Prefix(tostring(text or ""), 160):gmatch("%S+") do
 		w = w:gsub("^[%p]+", ""):gsub("[%p]+$", "")
 		if w ~= "" then
 			table.insert(words, w)
@@ -158,7 +158,7 @@ local function AutoTitle(text)
 		end
 	end
 	local title = table.concat(words, " ")
-	if #title > 24 then title = title:sub(1, 24):gsub("%s+%S*$", "") end
+	if #title > 24 then title = Codec.Prefix(title, 24):gsub("%s+%S*$", "") end
 	if title == "" then return nil end
 	return title:sub(1, 1):upper() .. title:sub(2)
 end
@@ -303,19 +303,31 @@ end
 local strip
 local cellPool = {}
 
+-- Scale so that one UI unit is exactly one physical pixel (see Blizzard's PixelUtil).
+-- Resizing the game window changes the physical size, and a strip left at the old
+-- scale draws cells the bridge cannot read, so this runs again on every display
+-- or UI-scale change and before every strip is drawn.
+function WoWAI.FitStrip()
+	if not strip then return end
+	local physH = 1080
+	if GetPhysicalScreenSize then
+		local _, h = GetPhysicalScreenSize()
+		if h and h > 0 then physH = h end
+	end
+	local scale = 768 / physH
+	if strip.wowaiScale ~= scale then
+		strip:SetScale(scale)
+		strip.wowaiScale = scale
+	end
+end
+
 local function EnsureStrip()
 	if strip then return strip end
 	strip = CreateFrame("Frame", "WoWAIStrip", UIParent)
 	strip:SetFrameStrata("TOOLTIP")
 	strip:SetFrameLevel(10000)
-	-- Scale so that one UI unit is exactly one physical pixel (see Blizzard's PixelUtil).
-	local physH = 1080
-	if GetPhysicalScreenSize then
-		local _, h = GetPhysicalScreenSize()
-		physH = h or physH
-	end
 	if strip.SetIgnoreParentScale then strip:SetIgnoreParentScale(true) end
-	strip:SetScale(768 / physH)
+	WoWAI.FitStrip()
 	strip:SetPoint("TOPLEFT", UIParent, "TOPLEFT", 0, 0)
 	strip:SetSize(CELLS_PER_ROW * CELL, MAX_ROWS * CELL)
 	strip:Hide()
@@ -330,6 +342,7 @@ end
 local function ShowStrip(id, payload)
 	local cells = Codec.Encode(id % 65536, payload)
 	local s = EnsureStrip()
+	WoWAI.FitStrip()
 	local rows = math.ceil(#cells / CELLS_PER_ROW)
 	local total = rows * CELLS_PER_ROW
 	for i = 1, total do
@@ -369,6 +382,7 @@ end
 
 -- Redraw the strip from every outbound message the bridge hasn't acknowledged.
 local function RefreshStrip()
+	run.stripOwner = nil
 	local ids = {}
 	for id, rec in pairs(run.outbound) do
 		if not rec.acked then table.insert(ids, id) end
@@ -378,11 +392,28 @@ local function RefreshStrip()
 		return
 	end
 	table.sort(ids)
-	-- Newest first; drop the oldest if the frame would overflow.
+	-- Newer controls can interrupt a transfer. Resume from the saved cursor
+	-- once they clear. Only the complete request receives an acknowledgement.
 	local parts, size, latest = {}, 0, ids[#ids]
 	for i = #ids, 1, -1 do
-		local r = RecordFor(ids[i], run.outbound[ids[i]])
-		if size + #r + 1 > Codec.MAX_PAYLOAD then break end
+		local rec = run.outbound[ids[i]]
+		local r = rec.frames and "" or RecordFor(ids[i], rec)
+		if rec.frames or #r > Codec.MAX_PAYLOAD then
+			if i ~= #ids then break end
+			rec.frames = rec.frames or Codec.Fragment(latest, r)
+			local owner = {}
+			run.stripOwner = owner
+			local function Rotate()
+				if run.stripOwner ~= owner or rec.acked or run.outbound[latest] ~= rec then return end
+				rec.part = (rec.part or 0) % #rec.frames + 1
+				ShowStrip(latest, rec.frames[rec.part])
+				WoWAI.UpdateStatus()
+				C_Timer.After(0.85, Rotate)
+			end
+			Rotate()
+			return
+		end
+		if size + #r > Codec.MAX_PAYLOAD then break end
 		table.insert(parts, 1, r)
 		size = size + #r + 1
 	end
@@ -940,7 +971,7 @@ local function Tick()
 		elseif rec.hello and now - rec.sentAt >= 20 then
 			run.outbound[id] = nil
 			changed = true
-		elseif now - rec.sentAt >= STRIP_SECONDS then
+		elseif now - rec.sentAt >= STRIP_SECONDS + (rec.frames and #rec.frames or 0) then
 			rec.tries = (rec.tries or 1) + 1
 			if rec.tries <= STRIP_TRIES then
 				-- Nobody picked it up: show it again.
@@ -1165,7 +1196,7 @@ function WoWAI.ExpandLinks(text)
 		local head = "[" .. l.name .. "] " .. DescribeLink(l.payload)
 		local body = table.concat(TooltipLines(l.payload), "\n  ")
 		local block = body ~= "" and (head .. "\n  " .. body) or head
-		if #block > LINK_BYTES_MAX then block = block:sub(1, LINK_BYTES_MAX) .. "..." end
+		if #block > LINK_BYTES_MAX then block = Codec.Prefix(block, LINK_BYTES_MAX) .. "..." end
 		table.insert(blocks, block)
 	end
 	return out .. "\n\n--- Linked from the game ---\n" .. table.concat(blocks, "\n"), #links
@@ -1207,32 +1238,33 @@ function WoWAI.Send(text, allow)
 		return
 	end
 	-- Shift-clicked links become [Name] plus their tooltip, which is what the agent can read.
-	local links
-	text, links = WoWAI.ExpandLinks(text)
+	local draft = text
+	text = WoWAI.ExpandLinks(text)
 	local ctx = WoWAI.GameContext()
-	local limit = Codec.MAX_PAYLOAD - 300 - #ToHex(ChatOptions(c)) - #ctx
-	if #text > limit then
-		AddHistory(c, "system", "That message is too long for one send (" .. #text .. " chars, max ~" .. limit .. "). Split it up." .. (links > 0 and " Each linked item adds its tooltip to the message." or ""))
-		WoWAI.Render()
-		return
-	end
 	-- Every message carries its own sender, including after an alt switch.
 
-	db.lastSeq = db.lastSeq + 1
-	local id = db.lastSeq
+	local id = db.lastSeq + 1
 	local tokens = {}
 	if c.resetNext then table.insert(tokens, "n") end
 	if c.agent and c.agent ~= "" then table.insert(tokens, "agent=" .. c.agent) end
 	local options = ChatOptions(c)
 	if options ~= "" then table.insert(tokens, "opts=" .. ToHex(options)) end
-	c.pendingOptions, c.pendingAgent = options, c.agent or ""
-	c.pendingContext = ctx
 	local allowHex
 	if type(allow) == "table" and #allow > 0 then
 		table.insert(tokens, "allow=" .. table.concat(allow, ","))
 		allowHex = ToHex(table.concat(allow, US))
 	end
 	local flags = table.concat(tokens, ";")
+	local rec = { chat = c.id, cwd = c.cwd, flags = flags, name = c.name, text = text, ctx = ctx, sentAt = GetTime() }
+	if #text > Codec.MAX_PROMPT or #RecordFor(id, rec) > Codec.MAX_RECORD then
+		c.draft = draft
+		if ui.input then ui.input:SetText(draft) end
+		AddHistory(c, "system", "Draft kept. WoWAI accepts up to 256 KiB per prompt including linked tooltips and 288 KiB including message metadata. This prompt uses " .. #text .. " bytes.")
+		WoWAI.Render()
+		return
+	end
+	db.lastSeq = id
+	c.pendingOptions, c.pendingAgent, c.pendingContext = options, c.agent or "", ctx
 	local newSession = c.resetNext and true or nil
 	c.resetNext = nil
 	db.outbox = {
@@ -1266,7 +1298,8 @@ function WoWAI.Send(text, allow)
 	db.settings.shown = true
 
 	if db.settings.mode == "pixel" then
-		run.outbound[id] = { chat = c.id, cwd = c.cwd, flags = flags, name = c.name, text = text, ctx = ctx, sentAt = GetTime() }
+		rec.name = c.name
+		run.outbound[id] = rec
 		run.sentAt = GetTime()
 		run.polls = 0
 		StartActivity(c, id)
@@ -2005,8 +2038,9 @@ function WoWAI.UpdateStatus()
 				s = ChatAgentName(c) .. " is working on #" .. id .. " - " .. ActivityLine(c)
 			elseif rec and not rec.acked then
 				s = "Sending #" .. id .. (rec.tries and rec.tries > 1 and (" (try " .. rec.tries .. "/" .. STRIP_TRIES .. ")") or "") .. "..."
+				if rec.frames then s = "Sending #" .. id .. " - part " .. rec.part .. "/" .. #rec.frames end
 				local state = WoWAI.BridgeState()
-				if state == "down" then s = s .. " - bridge not seen lately, is the bridge running?" end
+				if state == "down" and not rec.frames then s = s .. " - bridge not seen lately, is the bridge running?" end
 			else
 				s = "Waiting for #" .. id .. " (checked " .. (run.polls or 0) .. "x)"
 				if elapsed > 45 then
@@ -3170,7 +3204,7 @@ local HELP = table.concat({
 	"/ai <text>                         send <text> to the current chat straight from the game chat box (/wow-ai <text> too). A message that starts with a command word is still sent when the rest of the line doesn't fit that command",
 	"/r <text>                          replies to the agent when it was the last to message you (else normal whisper reply)",
 	"/wow-ai echo summary|full|short|off|<chars>   how much of each reply to print in the game chat (summary = the agent's closing TL;DR lines)",
-	"/wow-ai longchat on|off        let the game chat box take 4000 characters (for long /ai messages)",
+	"/wow-ai longchat on|off        allow long /ai messages (256 KiB after link expansion)",
 	"/wow-ai new [name]             start a new chat (its own agent session, like a new terminal)",
 	"/wow-ai chat <n|name>          switch chats (or click one in the left panel)",
 	"/wow-ai rename [name]          rename the current chat (no name = dialog; right-clicking the chat in the left panel offers it too)",
@@ -3245,7 +3279,7 @@ end
 local function ApplyLongChat()
 	local box = ChatFrame1EditBox
 	if not box or not box.SetMaxLetters then return end
-	box:SetMaxLetters(db.settings.longchat and 4000 or 255)
+	box:SetMaxLetters(db.settings.longchat and 0 or 255)
 end
 
 SLASH_WOWAI1 = "/wow-ai"
@@ -3370,7 +3404,7 @@ SlashCmdList["WOWAI"] = function(msg)
 	elseif cmd == "longchat" then
 		if rest == "on" then s.longchat = true elseif rest == "off" then s.longchat = false end
 		ApplyLongChat()
-		AddHistory(c, "system", "game chat box limit: " .. (s.longchat and "4000 characters (fine for /ai; real chat over 255 may be rejected by the server)" or "255 (default)"))
+		AddHistory(c, "system", "game chat box limit: " .. (s.longchat and "extended for /ai (256 KiB per prompt; real chat over 255 may be rejected by the server)" or "255 (default)"))
 		WoWAI.Render()
 	elseif cmd == "signal" then
 		if rest == "on" then s.signal = true elseif rest == "off" then s.signal = false end
@@ -3443,11 +3477,16 @@ ev:RegisterEvent("PLAYER_REGEN_ENABLED")
 ev:RegisterEvent("UPDATE_MACROS")
 ev:RegisterEvent("CHAT_MSG_WHISPER")
 ev:RegisterEvent("CHAT_MSG_BN_WHISPER")
+-- A client that does not know one of these still gets the refit before each draw.
+pcall(ev.RegisterEvent, ev, "DISPLAY_SIZE_CHANGED")
+pcall(ev.RegisterEvent, ev, "UI_SCALE_CHANGED")
 ev:SetScript("OnEvent", function(self, event, arg1)
 	if event == "ADDON_LOADED" then
 		if arg1 == ADDON_NAME then
 			InitDB()
 		end
+	elseif event == "DISPLAY_SIZE_CHANGED" or event == "UI_SCALE_CHANGED" then
+		WoWAI.FitStrip()
 	elseif event == "CHAT_MSG_WHISPER" or event == "CHAT_MSG_BN_WHISPER" then
 		-- A real person whispered: /r belongs to them again.
 		run.lastMessenger = "player"

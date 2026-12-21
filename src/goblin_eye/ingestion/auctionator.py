@@ -153,6 +153,10 @@ def _market_table(encoded: Any, market: str) -> dict:
     # Auctionator 358 PartsSerialize writes a 1-based sequence of CBOR maps.
     # Its migration can also stamp version on an inactive market's wrapper.
     indices = encoded.keys() - {'serialized', 'version'}
+    # Auctionator 360 DeserializeParts walks 1..N. A saved wrapper can
+    # additionally contain a CBOR null (0xf6) at index 0. Never discard data.
+    if encoded.get(0) == '\xf6':
+        indices.discard(0)
     if (encoded['serialized'] is not True or not indices
             or any(type(i) is not int or not 1 <= i <= len(indices) for i in indices)):
         raise ValueError(f"Invalid Auctionator serialized parts in {market}")
@@ -261,6 +265,7 @@ def discover_auctionator_files(configured: Iterable[str] = ()) -> list[Path]:
 
 class AuctionatorSavedVariablesAdapter:
     economic_period = "unknown"
+    history_limit = 0
     capability = AdapterCapability(
         key="auctionator_savedvariables_v339",
         display_name="Auctionator SavedVariables",
@@ -301,7 +306,6 @@ class AuctionatorSavedVariablesAdapter:
                 market_data = capture.markets[raw_market]
                 market_id = local_market(connection,source_id,scan_at,
                     realm=identity[0], faction=identity[1])
-                market_count += 1
                 if reset_policy:
                     baseline = {r['item_key']:r['digest'] for r in connection.execute(
                         'SELECT item_key,digest FROM auction_reset_baselines WHERE path=? AND raw_market=?',
@@ -323,6 +327,20 @@ class AuctionatorSavedVariablesAdapter:
                 price_body = json.dumps(archived,sort_keys=True,separators=(',', ':'),allow_nan=False).encode()
                 price_hash = hashlib.sha256(price_body).hexdigest()
                 reference = "auctionator-price:" + raw_market
+                # Re-saving unrelated addon data must not rewrite the entire
+                # daily table or delay other local imports behind a writer.
+                latest = connection.execute("""SELECT h.identity,d.url,h.retrieved_at FROM market_captures h
+                    JOIN source_documents d ON d.id=h.document_id
+                    WHERE h.source_id=? AND h.market_id=? AND h.granularity='daily_capture'
+                    ORDER BY h.retrieved_at DESC,h.id DESC LIMIT 1""", (source_id,market_id)).fetchone()
+                if not reset_policy and latest and latest[:2] == (price_hash, reference):
+                    # A previously seen table may have been restored since the
+                    # latest distinct capture. Keep its original retrieval time.
+                    applied = connection.execute("""SELECT MAX(imported_at) FROM price_health_counts
+                        WHERE source_id=? AND market_id=?""", (source_id,market_id)).fetchone()[0]
+                    if applied == latest['retrieved_at']:
+                        continue
+                market_count += 1
                 connection.execute("""INSERT OR IGNORE INTO source_documents(source_id,url,retrieved_at,content_type,sha256,body)
                     VALUES (?,?,?,'application/json',?,?)""",(source_id,reference,imported,price_hash,price_body))
                 doc_id = connection.execute("SELECT id FROM source_documents WHERE source_id=? AND url=? AND sha256=?",
@@ -368,6 +386,17 @@ class AuctionatorSavedVariablesAdapter:
                         record_count += 1
                 record_capture(connection,source_id,market_id,price_hash,None,imported,'daily_capture',history_points,
                     doc_id,period=self.economic_period,limitations=[identity[2], ('Changed current prices after reset; unchanged old entries, daily ranges and quantities excluded. Per-item capture time unknown.' if reset_policy else 'Day-level addon summaries; per-item capture time unknown. Quantity is a daily observed high. Not independent individual scan rows.')])
+                if self.history_limit:
+                    expired = connection.execute("""SELECT id,document_id FROM market_captures
+                        WHERE source_id=? AND market_id=? AND granularity='daily_capture'
+                        ORDER BY (identity=?) DESC,retrieved_at DESC,id DESC LIMIT -1 OFFSET ?""",
+                        (source_id,market_id,price_hash,self.history_limit)).fetchall()
+                    for old in expired:
+                        connection.execute("DELETE FROM market_price_points WHERE capture_id=?", (old['id'],))
+                        connection.execute("DELETE FROM market_captures WHERE id=?", (old['id'],))
+                        connection.execute("""DELETE FROM source_documents WHERE id=? AND source_id=?
+                            AND NOT EXISTS (SELECT 1 FROM market_captures WHERE document_id=?)""",
+                            (old['document_id'],source_id,old['document_id']))
             connection.execute(
                 """INSERT INTO watched_files(path, adapter_key, last_modified_at, last_hash,
                 last_import_at, last_status, last_error) VALUES (?, ?, ?, ?, ?, 'complete', NULL)
@@ -399,6 +428,7 @@ class AuctionatorWatcher:
         self._failed: dict[Path, tuple[tuple, float]] = {}
 
     def scan_once(self) -> list[ImportResult]:
+        from goblin_eye import diagnostics
         imported: list[ImportResult] = []
         with self.database.transaction() as connection:
             profile_signature = tuple(market_profile(connection).values())
@@ -412,10 +442,13 @@ class AuctionatorWatcher:
                 failed = self._failed.get(path)
                 if failed and failed[0] == signature and time.monotonic() < failed[1]:
                     continue
+                diagnostics.event('auctionator_attempt', file_id=diagnostics.token(path), retry=bool(failed))
                 imported.append(self.adapter.import_file(self.database, path))
+                diagnostics.event('auctionator_complete', file_id=diagnostics.token(path), recovered=bool(failed))
                 self._seen[path] = signature
                 self._failed.pop(path, None)
             except Exception as exc:
+                diagnostics.event('auctionator_failed', file_id=diagnostics.token(path), reason=diagnostics.reason(exc))
                 if is_database_busy(exc):
                     raise
                 if signature is not None:

@@ -49,17 +49,15 @@ def initialize_database(database: Database) -> None:
 
 
 def _price_observation_rollups(connection):
-    """Read price history once for both source and market diagnostics."""
+    """Read the same transactionally maintained counts for sources and markets."""
     by_source = {}
     by_market = {}
-    # Both legacy indexes require lookups into the large table for timestamps.
-    # A sequential grouped read produces the two diagnostics together.
     groups = connection.execute("""
-        SELECT p.source_id,p.market_id,COUNT(*) record_count,
+        SELECT p.source_id,p.market_id,SUM(p.records) record_count,
             MAX(p.observed_date) latest_aggregate_date,
             MAX(CASE WHEN p.source_id=(SELECT id FROM sources WHERE source_key='local-auctionator')
                 THEN p.observed_date||'T00:00:00+00:00' ELSE p.source_modified_at END) latest_source_observation
-        FROM price_observations p NOT INDEXED GROUP BY p.source_id,p.market_id
+        FROM price_health_counts p GROUP BY p.source_id,p.market_id
     """)
     for row in groups:
         source_id = row["source_id"]
@@ -366,17 +364,18 @@ class ResearchService:
             )
             return result
 
-    def documents(self, source_key: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    def documents(self, source_key: str | None = None, limit: int = 100, offset: int = 0) -> list[dict[str, Any]]:
         integer(limit, "limit", 1, 500)
+        integer(offset, "offset")
         if source_key is not None: text(source_key, "source_key")
         clause = "WHERE source_id=(SELECT id FROM sources WHERE source_key=?)" if source_key else ""
         parameters: list[Any] = [source_key] if source_key else []
-        parameters.append(limit)
+        parameters.extend((limit, offset))
         with self.database.transaction() as connection:
             rows = connection.execute(
                 f"""WITH latest AS MATERIALIZED (
                     SELECT id FROM source_documents {clause}
-                    ORDER BY retrieved_at DESC, id DESC LIMIT ?
+                    ORDER BY retrieved_at DESC, id DESC LIMIT ? OFFSET ?
                 ) SELECT sd.id, s.source_key, sd.url, sd.retrieved_at, sd.content_type,
                 sd.cache_control, sd.sha256, LENGTH(sd.body) byte_count
                 FROM latest JOIN source_documents sd ON sd.id=latest.id JOIN sources s ON s.id=sd.source_id
@@ -485,7 +484,7 @@ class ResearchService:
                  WHERE rd.source_id=s.id AND rd.active=1) travel_node_count,
                 (SELECT COUNT(*) FROM travel_edges te JOIN research_datasets rd ON rd.id=te.dataset_id
                  WHERE rd.source_id=s.id AND rd.active=1) travel_edge_count,
-                (SELECT COUNT(*) FROM auction_rows a JOIN snapshots sn ON sn.id=a.snapshot_id
+                (SELECT COALESCE(SUM(a.records),0) FROM auction_health_counts a JOIN snapshots sn ON sn.id=a.snapshot_id
                  WHERE sn.source_id=s.id) auction_row_count,
                 (SELECT MAX(sn.captured_at) FROM snapshots sn WHERE sn.source_id=s.id) latest_listing_scan
                 FROM sources s ORDER BY s.trust_rank, s.name"""
@@ -537,6 +536,7 @@ class ResearchService:
                 "stopping": w._stop.is_set()} for w in list(WATCHERS)],
             "worker_scope": "Only this process; an MCP process cannot assert the separate dashboard worker is alive.",
             "auction_imports": {
+                "local_scan_history_limit": self.settings.local_scan_history_limit,
                 "public_ahledger": self.settings.auto_sync_ahledger,
                 "local_auctionator": self.settings.auto_discover_auctionator,
                 "local_ahledger": self.settings.auto_import_ahledger_scans,
@@ -571,8 +571,8 @@ class ResearchService:
                 AND po.item_id IS NOT NULL AND NOT EXISTS
                 (SELECT 1 FROM item_observations io WHERE io.item_id=po.item_id)"""
             ).fetchone()[0]
-            local_depth_count = connection.execute("SELECT COUNT(*) FROM auction_rows").fetchone()[0]
-            local_price_count = connection.execute("""SELECT COUNT(*) FROM price_observations p
+            local_depth_count = connection.execute("SELECT COALESCE(SUM(records),0) FROM auction_health_counts").fetchone()[0]
+            local_price_count = connection.execute("""SELECT COALESCE(SUM(p.records),0) FROM price_health_counts p
                 JOIN sources s ON s.id=p.source_id WHERE s.source_key='local-auctionator'""").fetchone()[0]
             forever_recipe_counts = connection.execute("""SELECT COUNT(*) recipes,
                 SUM(CASE WHEN r.output_quantity IS NOT NULL THEN 1 ELSE 0 END) quantified,
@@ -663,11 +663,13 @@ class ResearchService:
             counts = {
                 table: connection.execute(f"SELECT COUNT(*) count FROM {table}").fetchone()["count"]
                 for table in ("items", "item_observations", "recipes", "vendors",
-                              "snapshots", "listings", "price_observations", "source_documents",
+                              "snapshots", "listings", "source_documents",
                               "research_datasets", "recipe_facts", "reagent_facts", "world_entity_facts", "acquisition_facts",
-                              "travel_nodes", "travel_edges", "auction_rows", "item_instance_facts",
+                              "travel_nodes", "travel_edges", "item_instance_facts",
                               "character_quest_snapshots", "enchant_facts", "dungeon_labels", "dungeon_memberships")
             }
+            counts["price_observations"] = source_health["price_record_count"]
+            counts["auction_rows"] = sum(source["auction_row_count"] for source in source_health["sources"])
             stored_counts = dict(counts)
             # Archived world revisions remain inspectable but do not double the active graph's coverage.
             for table in ("recipe_facts", "world_entity_facts", "acquisition_facts", "travel_nodes", "travel_edges", "enchant_facts", "dungeon_labels", "dungeon_memberships"):

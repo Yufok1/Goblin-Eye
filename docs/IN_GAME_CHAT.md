@@ -45,6 +45,14 @@ For AI-directed window artwork and named HUD layout copies, see [Theme Studio](T
 Type `/wow-ai` or `/wowai` to open chat. `/wowai mini` shows the draggable
 eye; click it to reopen the window. A new live installation may start hidden.
 
+Paste long requests into the **WoWAI window** and press Send once. It accepts
+up to 256 KiB of UTF-8 text including expanded link tooltips. The part counter
+cycles until the local bridge receives and checks the complete message. A missed
+part can arrive on a later pass. Large messages take longer to send. Update both
+the bridge and addon together. The selected model still has its own context limit.
+For the separate game chat box, `/wow-ai longchat on` extends the input for
+`/ai`. Ordinary game chat still has server limits.
+
 **Stop**, directly below Send, cancels the selected chat's running or queued AI
 request and preserves your draft. Other chats keep running. `/wow-ai stop` and
 `/wow-ai cancel` do the same thing. The next message starts a fresh agent session;

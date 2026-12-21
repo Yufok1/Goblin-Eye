@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+- Item research, recipe evidence, mob valuation coverage and killable-mob searches
+  no longer re-rank every item name or read superseded datasets; typical calls drop
+  from 10–35 s to under 3 s with identical results. Repeat stat and effect searches
+  are cached per process. A stat key recorded nowhere is labelled `not_recorded`
+  with close matches instead of returning a silent empty page.
+- Remove superseded static research versions (`prune_superseded_research`, and the
+  `prune-research` command with `--apply` and `--vacuum`).
+- Quest log export: level 0 is unknown, and an empty objective table counts only when
+  the game's legacy quest log confirms zero objectives. Older saves with empty
+  objectives are reported as not recorded instead of empty.
+- Realm falls back to Alts Forever's realm key, labelled. A newer Alts zone that
+  disagrees with the exported location is flagged as superseding it.
+- Learning plans report 0 for materials absent from recorded bags or bank.
+- The character preflight lists mismatched slots beside blocking slots.
+- Oversized market depth, scan summary and travel pages are trimmed to the agent
+  budget with `next_offset`; cached document lists page with `offset`; MCP lookups
+  of unknown IDs return a `not_found` status.
+- Empty Forever-table mob rankings name the bases that have data.
+- WoWAI bridge retries Windows file-lock rename errors and rotates `bridge.log`;
+  lifecycle tests remove their temporary bridge copies.
+- Diagnostics follow a database selected outside the project data folder, and the
+  disabled `recover-history` command says so in its help.
+
+- Stop building CurseForge release artifacts. The standalone Windows ZIP ships
+  only `integrations/alts-forever` alongside the dashboard, MCP servers, and the
+  `Goblin-Eye-Chat/AGENTS.md` read-only workspace guide. WoWAI, Theme Studio and
+  their setup stay in the source folder.
 - Restore the observation export for the reviewed Alts Forever 1.17.0 package.
 - Pace public AHledger item lookups and honor the provider's retry delay when rate limited.
 - Support the Alts Forever 1.16.1 numeric exporter and Auctionator 358 saves

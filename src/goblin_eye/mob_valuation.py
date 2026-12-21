@@ -402,10 +402,20 @@ class MobValuation:
             if unit_basis==forever.BASIS:
                 if group_size!=1:
                     raise ValueError("Forever table ranking supports solo corpse values only")
-                result = forever.ranking(c,roster_sql,scope_args,forever.world_build(c,loot_build),
+                table_build = forever.world_build(c,loot_build)
+                result = forever.ranking(c,roster_sql,scope_args,table_build,
                                          min_value_copper,include_unvalued,limit,offset)
                 for hit in result["records"]:
                     hit["farm_evidence"] = world.get(hit["npc_id"])
+                if not result.get("total") and not forever.templates(c,table_build):
+                    # No published Forever loot tables for this build: say so
+                    # rather than presenting an empty ranking as "no good mobs".
+                    result["empty_basis"] = {
+                        "reason": f"No Forever loot tables are published for build {table_build}.",
+                        "alternatives": [
+                            {"unit_basis": forever.PER_KILL, "basis": "published Forever community samples, per kill"},
+                            {"unit_basis": classic.BASIS, "basis": "pinned Classic loot tables (baseline, not Forever)"}],
+                        "follow_up": "search_mob_valuations(unit_basis=<alternative>, same filters)"}
                 return {**result,**farm,"group_size":group_size,"min_level":min_level,"max_level":max_level,
                         "zone":zone,"rank":rank,"creature_type":creature_type}
             dataset = classic.revision(c)
@@ -476,8 +486,10 @@ class MobValuation:
             WHERE d.active=1 AND s.source_key=? AND s.source_type='community'
               AND (l.reported_kills>0 OR l.sampled_corpses>0) AND (? IS NULL OR d.game_build=?)""",
             (DROP_TABLES,loot_build,loot_build))}
-        linked = {r[0] for r in c.execute("""SELECT DISTINCT a.entity_id FROM acquisition_facts a
-            JOIN research_datasets d ON d.id=a.dataset_id WHERE d.active=1 AND a.entity_type='npc'
+        # CROSS JOIN starts from the few active datasets. Starting from the
+        # entity index would read every superseded dataset's rows (~10 s).
+        linked = {r[0] for r in c.execute("""SELECT DISTINCT a.entity_id FROM research_datasets d
+            CROSS JOIN acquisition_facts a ON a.dataset_id=d.id WHERE d.active=1 AND a.entity_type='npc'
             AND a.method='forever_drop' AND a.evidence_basis='forever_community'""")}
         candidates, _ = self._ranked_candidates(c,rows,0,"provider_modeled_per_kill",True,build)
         coverage = dict(indexed_in_scope=len(candidates),reported_kill_or_corpse=0,table_rule=0,
@@ -622,12 +634,13 @@ class MobValuation:
                 forever_table_coverage={"game_build":build,"sourced_mob_rows":len(rules),"with_known_subtotal":valued})
             if not include_comparison:
                 return strict
+            # CROSS JOINs start from datasets so superseded rows are never read.
             counts = c.execute(f"""WITH roster AS (
-                SELECT DISTINCT w.entity_id npc_id FROM world_entity_facts w
-                JOIN research_datasets d ON d.id=w.dataset_id WHERE w.entity_type='npc'
+                SELECT DISTINCT w.entity_id npc_id FROM research_datasets d
+                CROSS JOIN world_entity_facts w ON d.id=w.dataset_id WHERE w.entity_type='npc'
                 AND ((? IS NULL AND d.active=1) OR d.game_build=?)
             ), combat AS (
-                SELECT a.entity_id npc_id FROM acquisition_facts a JOIN research_datasets d ON d.id=a.dataset_id
+                SELECT a.entity_id npc_id FROM research_datasets d CROSS JOIN acquisition_facts a ON a.dataset_id=d.id
                 WHERE d.active=1 AND a.entity_type='npc' AND a.method IN ('drop','forever_drop','skinning')
                 UNION SELECT l.npc_id FROM mob_loot_samples l JOIN research_datasets d ON d.id=l.dataset_id
                 JOIN sources s ON s.id=d.source_id WHERE d.active=1 AND s.source_type='community'

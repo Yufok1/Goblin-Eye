@@ -50,9 +50,17 @@ def matches_profile(profile, *, faction='unknown', region='unknown', realm='unkn
 
 
 def configure_market(database, settings):
+    values = {key: getattr(settings, 'local_' + key) for key in ('faction','ruleset','region','realm')}
+    # A companion opening an already configured database can read through a
+    # long-running import. Only queue for the writer if configuration changed.
+    with database.transaction() as c:
+        current = market_profile(c)
+        desired = _merge_identity(current.copy(), values)
+        market = c.execute("SELECT faction,ruleset,region FROM markets WHERE market_key=?", (MARKET_KEY,)).fetchone()
+        if current == desired and (market is None or all(market[k] == desired[k] for k in market.keys())):
+            return
     with database.write_transaction() as c:
         profile = market_profile(c)
-        values = {key: getattr(settings, 'local_' + key) for key in ('faction','ruleset','region','realm')}
         profile = _merge_identity(profile, values)
         _save_profile(c, profile)
         c.execute("UPDATE markets SET faction=?,ruleset=?,region=? WHERE market_key=?",

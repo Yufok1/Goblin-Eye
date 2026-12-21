@@ -156,6 +156,51 @@ function jobsFromStrip(headerId, payload) {
   return jobs;
 }
 
+// One receiver per bridge, surviving capture worker restarts. The addon repeats
+// frames until the normal job acknowledgement. Never parse a partial record.
+function createStripReceiver() {
+  const transfers = new Map();
+  return function receive(headerId, payload, now = Date.now()) {
+    for (const [key, t] of transfers) if (now - t.at > 5 * 60_000) transfers.delete(key);
+    if (typeof payload !== 'string' || !payload.startsWith('!WA1:')) return jobsFromStrip(headerId, payload);
+    if (Buffer.byteLength(payload) > 3200 || /[\x1e\x1f]/.test(payload)) return [];
+    const match = /^!WA1:(\d+):(\d+):(\d+):(\d+):(\d+):(\d+):/.exec(payload);
+    if (!match) return [];
+    const [id, size, a, b, count, index] = match.slice(1).map(Number);
+    if (!Number.isSafeInteger(id) || !id || id % 65536 !== headerId ||
+        size > 2 * 288 * 1024 || size <= 3200 || count < 2 || count > 192 ||
+        index < 1 || index > count || a >= 65521 || b >= 65521) return [];
+    const part = payload.slice(match[0].length);
+    const bytes = Buffer.byteLength(part);
+    if (!bytes || bytes > 3120 || (index !== count && bytes < 3117)) return [];
+    const key = [id, size, a, b, count].join(':');
+    let t = transfers.get(key);
+    if (!t) {
+      if (transfers.size >= 32) transfers.delete(transfers.keys().next().value);
+      t = { parts: new Array(count), received: 0, at: now };
+      transfers.set(key, t);
+    }
+    if (!t.parts || t.parts[index - 1] === part) return [];
+    if (t.parts[index - 1] !== undefined) { transfers.delete(key); return []; }
+    t.at = now;
+    t.parts[index - 1] = part;
+    if (++t.received !== count) return [];
+    transfers.delete(key);
+    const wire = t.parts.join('');
+    const data = Buffer.from(wire);
+    if (data.length !== size) return [];
+    let x = 1, y = 0;
+    for (const byte of data) { x = (x + byte) % 65521; y = (y + x) % 65521; }
+    if (a !== x || b !== y) return [];
+    const record = wire.replace(/~[~f]/g, token => token === '~~' ? '~' : '\x1f');
+    if (Buffer.byteLength(record) > 288 * 1024) return [];
+    const jobs = jobsFromStrip(headerId, record);
+    if (jobs.length !== 1 || jobs[0].id !== id || Buffer.byteLength(jobs[0].text) > 256 * 1024) return [];
+    transfers.set(key, {at: now}); // suppress repeat cycles while the job is queued
+    return jobs;
+  };
+}
+
 // The reload path: the addon's SavedVariables file holds an `outbox` table with
 // hex-encoded text and cwd. Returns null when there is no complete outbox.
 function parseOutbox(src) {
@@ -213,6 +258,8 @@ const MAP_HINT = [
   'You can mark the player\'s world map. Either append commands to the file named by the WOW_AI_MAP_FILE environment variable (one JSON object per line) or, for a few marks, end the reply with a fenced block whose language tag is wowmap containing them. Commands:',
   '{"op":"set","layer":"<name>","title":"<shown title>","ordered":true,"loop":false,"points":[{"m":<uiMapID>,"x":<0-100>,"y":<0-100>,"label":"<text>","kind":"quest"}]}  replaces that layer; "ordered" draws a numbered route with a navigator, "loop" closes it.',
   '{"op":"clear","layer":"<name>"} removes a layer; {"op":"clearall"} removes them all.',
+  'The navigator arrow follows the route you draw: a new or changed ordered layer becomes the player\'s active route at stop 1, even if they were following another one. Do not tell the player you cannot set their route. To replace an old route, clear it in the same reply. The player can also switch with /aimap nav <layer> [stop].',
+  'For each quest route point, include instructions (a short plain-text description of what to do here) and advance ("pickup", "objective", "turnin", or "manual"). For pickup/objective/turnin include the numeric questID. For objective also include objectiveIndex, the one-based index in the saved quest objectives. Use evidence for IDs and indices. Use manual when the goal lacks a verified quest-log match. Travel points use arrival. To annotate an existing route, keep its layer, title, labels, order and coordinates.',
   'x and y are map percent on the map with that uiMapID (the context gives the player\'s current one). kind is one of ore, herb, quest, turnin, kill, loot, object, explore, npc, trainer, vendor, dungeon, flight, poi. Only mark the map when asked for a route, marks or locations; say in the reply what you drew.',
 ];
 
@@ -413,7 +460,7 @@ function luaCatalogs(catalogs) {
 //   {"op":"clear","layer":"mining"}    {"op":"clearall"}
 
 const MAP_KINDS = new Set(['ore', 'herb', 'quest', 'turnin', 'kill', 'loot', 'object', 'explore', 'npc', 'trainer', 'vendor', 'dungeon', 'flight', 'poi']);
-const MAP_LIMITS = { layers: 12, pointsPerLayer: 400, totalPoints: 1500, label: 80, title: 80 };
+const MAP_LIMITS = { layers: 12, pointsPerLayer: 400, totalPoints: 1500, label: 80, title: 80, instructions: 400 };
 
 function cleanText(s, max) {
   return String(s ?? '').replace(/[\x00-\x1f\x7f|]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
@@ -432,10 +479,23 @@ function validateMapCommand(c, why = []) {
   for (const p of c.points.slice(0, MAP_LIMITS.pointsPerLayer)) {
     const m = Number(p && p.m), x = Number(p && p.x), y = Number(p && p.y);
     if (!Number.isInteger(m) || m <= 0 || m > 99999 || !Number.isFinite(x) || !Number.isFinite(y)) continue;
-    points.push({
+    const point = {
       m, x: Math.round(Math.min(100, Math.max(0, x)) * 100) / 100, y: Math.round(Math.min(100, Math.max(0, y)) * 100) / 100,
       label: cleanText(p.label, MAP_LIMITS.label), kind: MAP_KINDS.has(p.kind) ? p.kind : 'poi',
-    });
+    };
+    if (typeof p.instructions === 'string') point.instructions = cleanText(p.instructions, MAP_LIMITS.instructions);
+    if (p.advance != null && p.advance !== 'arrival') {
+      point.advance = 'manual';
+      if (['pickup', 'objective', 'turnin'].includes(p.advance) && Number.isSafeInteger(p.questID) && p.questID > 0 &&
+          (p.advance !== 'objective' || (Number.isSafeInteger(p.objectiveIndex) && p.objectiveIndex > 0))) {
+        point.advance = p.advance;
+        point.questID = p.questID;
+        if (p.advance === 'objective') point.objectiveIndex = p.objectiveIndex;
+      } else if (p.advance !== 'manual') {
+        why.push(`layer ${layer}, point ${points.length + 1}: invalid completion rule, using manual advance`);
+      }
+    }
+    points.push(point);
   }
   if (c.points.length > MAP_LIMITS.pointsPerLayer) why.push(`layer ${layer}: kept the first ${MAP_LIMITS.pointsPerLayer} points`);
   if (points.length < c.points.slice(0, MAP_LIMITS.pointsPerLayer).length) why.push(`layer ${layer}: dropped invalid points`);
@@ -513,7 +573,14 @@ function luaMap(map) {
   const lines = ['\tmap = {', `\t\tepoch = ${luaStr(map.epoch)},`, `\t\tversion = ${Number(map.version) || 0},`, '\t\tlayers = {'];
   for (const [name, l] of Object.entries(map.layers || {})) {
     lines.push(`\t\t\t{ name = ${luaStr(name)}, title = ${luaStr(l.title)}, ordered = ${l.ordered ? 'true' : 'false'}, loop = ${l.loop ? 'true' : 'false'}, points = {`);
-    for (const p of l.points) lines.push(`\t\t\t\t{ ${p.m}, ${p.x}, ${p.y}, ${luaStr(p.label)}, ${luaStr(p.kind)} },`);
+    for (const p of l.points) {
+      const fields = [p.m, p.x, p.y, luaStr(p.label), luaStr(p.kind)];
+      if (p.instructions) fields.push('instructions = ' + luaStr(p.instructions));
+      if (p.advance) fields.push('advance = ' + luaStr(p.advance));
+      if (Number.isSafeInteger(p.questID)) fields.push('questID = ' + p.questID);
+      if (Number.isSafeInteger(p.objectiveIndex)) fields.push('objectiveIndex = ' + p.objectiveIndex);
+      lines.push(`\t\t\t\t{ ${fields.join(', ')} },`);
+    }
     lines.push('\t\t\t} },');
   }
   lines.push('\t\t},', '\t},');
@@ -608,7 +675,7 @@ module.exports = {
   fromHex, pad3, slotNumber, chatKey, sessKey,
   alreadyHandled, markHandled, pruneStale, MONTH_MS,
   resolveCwd, sameFolder, baseName,
-  parseFlags, jobsFromStrip, parseOutbox, systemPrompt, splitSummary,
+  parseFlags, jobsFromStrip, createStripReceiver, parseOutbox, systemPrompt, splitSummary,
   ruleFor, describeToolUse,
   luaStr, luaTable, SILENT_WAV,
   MAP_LIMITS, validateMapCommand, newMap, applyMapCommands, extractMapBlocks, parseMapFile, luaMap,

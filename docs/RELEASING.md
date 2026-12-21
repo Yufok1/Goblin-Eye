@@ -8,8 +8,6 @@ dashboard, and commit the intended release first.
 .\python\python.exe -m unittest discover -s tests -v
 npm ci --ignore-scripts
 npm run build
-npm ci --ignore-scripts --prefix wow-ai
-npm test --prefix wow-ai
 .\python\python.exe scripts/build_release.py
 .\python\python.exe scripts/verify_release.py dist/Goblin-Eye-0.2.0-Windows.zip
 ```
@@ -57,12 +55,19 @@ Use branch protection for main once the first CI checks have run.
 
 The repository includes the prebuilt dashboard so GitHub source downloads can
 also run with the included Windows launcher. Friends should normally choose the
-versioned Windows ZIP from Releases. The ZIP contains START-HERE.md and all setup
-documents, but no personal config, database, saved addon data, AI credentials,
-development environment or CurseForge data addons. The optional modified WoWAI
-addon/bridge and Windows speech are included with their license and setup guide.
-The verifier installs them into a mock client, checks generated read-only MCP
-connections, parses the Codex TOML and verifies relocation without losing Inbox.
-Node >=22.2 is required for these release checks; no agent login or live game is
-used. Review all prospective tracked text for private paths, secrets and captured
-data before pushing. The allowlist excludes local chat/runtime files and audio.
+versioned Windows ZIP from Releases. The ZIP contains START-HERE.md, all setup
+documents, `Goblin-Eye-Chat/AGENTS.md` as a read-only workspace guide, and
+`integrations/alts-forever`, with no personal config, database, saved addon
+data, AI credentials,
+development environment, or CurseForge data addons. This project does not build
+or upload CurseForge artifacts.
+
+The verifier checks the built archive on a spaced path, confirms the bundled
+Python runtime and manifest hashes, initializes a clean database, checks the
+prebuilt dashboard, verifies that read-only `mcp` exposes research tools without
+mutating companion tools while `companion-mcp` exposes bounded companion writes,
+and exercises `Run-Goblin-Eye.ps1 -InitializeOnly` and `Start-Agent.cmd` on
+Windows. Node >=22.2 is used during CI/release builds to rebuild and verify the
+dashboard (`npm ci --ignore-scripts`, `npm run build`). Review all prospective
+tracked text for private paths, secrets and captured data before pushing. The
+allowlist excludes local runtime files, user configs, and personal data.

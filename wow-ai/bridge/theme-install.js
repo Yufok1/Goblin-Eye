@@ -1,5 +1,6 @@
 'use strict';
 const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
+const Files=require('./fs-retry');
 function installThemes(root,addonDir){
   const src=path.join(root,'integrations','theme-studio','GoblinEyeThemes');
   const dest=path.join(addonDir,'GoblinEyeThemes');
@@ -17,7 +18,7 @@ function installThemes(root,addonDir){
     fs.mkdirSync(parent,{recursive:true});
     if(fs.lstatSync(parent).isSymbolicLink())throw Error('Refusing linked asset directory');
     const temp=target+'.'+crypto.randomUUID()+'.tmp';
-    try{fs.copyFileSync(path.join(src,name),temp,fs.constants.COPYFILE_EXCL);fs.renameSync(temp,target);}
+    try{fs.copyFileSync(path.join(src,name),temp,fs.constants.COPYFILE_EXCL);Files.renameSync(temp,target);}
     finally{fs.rmSync(temp,{force:true});}
   }
   return dest;

@@ -2,6 +2,7 @@
 const fs=require('node:fs'), path=require('node:path'), crypto=require('node:crypto');
 const S=require('./theme-schema'),Saved=require('./theme-saved');
 const {acquire}=require('./instance-lock');
+const Files=require('./fs-retry');
 const PREFIX='-- Goblin Eye Theme Studio v1 ';
 const scopes=Object.keys(S.surfaces);
 const targets=scope=>scope==='all'?scopes:[scope];
@@ -72,7 +73,7 @@ function importArt(cfg,id,bytes){
     if(fs.lstatSync(target).isSymbolicLink()||!fs.readFileSync(target).equals(bytes))throw Error('Asset name collision');
   }else{
     const tmp=target+'.'+crypto.randomUUID()+'.tmp';
-    try{fs.writeFileSync(tmp,bytes,{flag:'wx'});fs.renameSync(tmp,target);}finally{fs.rmSync(tmp,{force:true});}
+    try{fs.writeFileSync(tmp,bytes,{flag:'wx'});Files.renameSync(tmp,target);}finally{fs.rmSync(tmp,{force:true});}
   }
   return {asset,width:w,height:h,activation:'Restart the client to discover new art, then use this asset ID.'};
 }
@@ -139,7 +140,7 @@ function publish(f,history,assets){
   const body=PREFIX+Buffer.from(JSON.stringify(history)).toString('base64')+'\nGoblinEyePublishedTheme='+lua(snapshot(history,assets))+'\n';
   if(Buffer.byteLength(body)>8*1024*1024)throw Error('Theme exceeds the publication size limit');
   const tmp=f+'.'+crypto.randomUUID()+'.tmp';
-  try{fs.writeFileSync(tmp,body,{flag:'wx'});fs.renameSync(tmp,f);}finally{fs.rmSync(tmp,{force:true});}
+  try{fs.writeFileSync(tmp,body,{flag:'wx'});Files.renameSync(tmp,f);}finally{fs.rmSync(tmp,{force:true});}
 }
 function apply(cfg,cmd){
   S.validate(cmd,S.change);

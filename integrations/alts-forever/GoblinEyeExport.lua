@@ -22,6 +22,17 @@ local requested, attempts, retryScheduled = {}, {}, false
 local MAX_ITEMS = 1000
 local MAX_ATTEMPTS = 4
 
+-- Count exporter outcomes only. No event arguments, item links, character
+-- identifiers, gameplay events, or error text enter these diagnostics.
+local counters = {}
+local function CountResult(code)
+    counters[code] = math.min(100000000, (counters[code] or 0) + 1)
+end
+local function Observe(stage, fn, ...)
+    local ok, result = pcall(fn, ...)
+    CountResult(stage .. (not ok and "_error" or result == false and "_incomplete" or "_ok"))
+end
+
 local function Key(link)
     link = Plain(link)
     if type(link) ~= "string" or #link > 2048 then return end
@@ -63,6 +74,7 @@ local function Capture(link, data)
         local ok, cached = pcall(C_Item.IsItemDataCachedByID, id)
         if not ok or secret(cached) then return false end
         if not cached then
+            CountResult("item_uncached")
             if not requested[id] and C_Item.RequestLoadItemDataByID then
                 requested[id] = true
                 pcall(C_Item.RequestLoadItemDataByID, id)
@@ -80,7 +92,7 @@ local function Capture(link, data)
     if secret(locale) then return false end
     if seen[key] and not data then return true end
     local fn = C_Item and C_Item.GetItemStats
-    if not fn then return false end
+    if not fn then CountResult("item_unavailable"); return false end
     local ok, raw = pcall(fn, link)
     if not ok or secret(raw) or type(raw) ~= "table" then return false end
     local stats = {}
@@ -114,6 +126,7 @@ local function Capture(link, data)
         if tooltipOK and not secret(tooltipData) then data = tooltipData end
     end
     local tooltip = Lines(data)
+    if #tooltip == 0 then CountResult("tooltip_unavailable") end
     if #tooltip == 0 and previous and previous.build == build then tooltip = previous.tooltip or {} end
     local metadata = {}
     local infoAPI = C_Item and C_Item.GetItemInfo or GetItemInfo
@@ -153,7 +166,17 @@ local function Drain()
     local processed = 0
     for key, link in pairs(pending) do
         attempts[key] = (attempts[key] or 0) + 1
-        if not Capture(link) then waiting[key] = link end
+        local retry = attempts[key] > 1
+        if retry then CountResult("item_retry") end
+        local ok, complete = pcall(Capture, link)
+        if not ok or not complete then
+            waiting[key] = link
+            CountResult(ok and "item_failed" or "item_error")
+            if attempts[key] == MAX_ATTEMPTS then CountResult("item_exhausted") end
+        else
+            CountResult("item_ok")
+            if retry then CountResult("item_recovered") end
+        end
         pending[key] = nil
         processed = processed + 1
         if processed == 4 then break end
@@ -172,7 +195,7 @@ Queue = function(link)
     local count = 0
     for _ in pairs(pending) do count = count + 1 end
     for _ in pairs(waiting) do count = count + 1 end
-    if count >= MAX_ITEMS and not pending[key] and not waiting[key] then return end
+    if count >= MAX_ITEMS and not pending[key] and not waiting[key] then CountResult("queue_full"); return end
     waiting[key] = nil
     pending[key] = link
     if not scheduled and C_Timer and C_Timer.After then
@@ -182,24 +205,39 @@ Queue = function(link)
 end
 
 -- Extend the data addon's own observation points; do not replace its scanners.
-local originalGear = ns.ScanGear
-ns.ScanGear = function(c)
-    local incomplete, changed = originalGear(c)
+-- Keep a session-local witness. A retained SavedVariables table alone does
+-- not establish that the current addon session observed the same equipment.
+local sessionGear, sessionSheet, SheetSoon
+local function ObserveGear(c, incomplete)
     for _, link in pairs(c.gear or {}) do Queue(link) end
     if not incomplete and not (InCombatLockdown and InCombatLockdown()) then
         local slots = {}
         for slot = 1, 19 do slots[slot] = (c.gear or {})[slot] or false end
         c.goblinEyeGear = {capturedAt = time(), slots = slots}
+        sessionGear = c.goblinEyeGear
+        -- Cache retries can change links without another equipment event.
+        -- Coalesce a replacement with any pending sheet capture.
+        if not sessionSheet and c == ns.char then
+            CountResult("sheet_retry")
+            SheetSoon()
+        end
     end
+    return sessionGear ~= nil
+end
+local originalGear = ns.ScanGear
+local originalContainers = ns.ScanContainers
+if type(originalGear) ~= "function" or type(originalContainers) ~= "function" or type(ns.On) ~= "function" then return end
+ns.ScanGear = function(c)
+    local incomplete, changed = originalGear(c)
+    sessionGear = nil
+    if changed then sessionSheet = nil end
+    Observe("gear", ObserveGear, c, incomplete)
     return incomplete, changed
 end
-
-local originalContainers = ns.ScanContainers
-ns.ScanContainers = function(bags, out, layout, links)
-    originalContainers(bags, out, layout, links)
+local function ObserveContainers(bags)
     local api = C_Container
-    if not api or not api.GetContainerItemLink or not api.GetContainerNumSlots then return end
-    if InCombatLockdown and InCombatLockdown() then return end
+    if not api or not api.GetContainerItemLink or not api.GetContainerNumSlots then return false end
+    if InCombatLockdown and InCombatLockdown() then return false end
     for _, bag in ipairs(bags) do
         local size = Plain(api.GetContainerNumSlots(bag))
         if type(size) == "number" then
@@ -207,12 +245,16 @@ ns.ScanContainers = function(bags, out, layout, links)
         end
     end
 end
+ns.ScanContainers = function(bags, out, layout, links)
+    originalContainers(bags, out, layout, links)
+    Observe("container", ObserveContainers, bags)
+end
 
 local originalScore = ns.ItemScore
 if originalScore then
     ns.ItemScore = function(link, role)
         local result = originalScore(link, role)
-        Queue(link)
+        Observe("score", Queue, link)
         return result
     end
 end
@@ -221,7 +263,7 @@ local function OnItem(tip, data)
     if (tip ~= GameTooltip and tip ~= ItemRefTooltip) or tip:IsForbidden() then return end
     if InCombatLockdown and InCombatLockdown() then return end
     local _, link = tip:GetItem()
-    if Key(link) then Capture(link, data) end
+    if Key(link) then Observe("tooltip", Capture, link, data) end
 end
 ns.On("PLAYER_LOGIN", function()
     if TooltipDataProcessor and TooltipDataProcessor.AddTooltipPostCall and Enum and Enum.TooltipDataType then
@@ -281,7 +323,7 @@ local function Talents()
     return {status=complete and "recorded" or "partial", configID=config, nodes=out}
 end
 local function Character()
-    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return end
+    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return false end
     local stats = {}
     stats.max_health = Number(Call(UnitHealthMax, "player"))
     stats.max_mana = Number(Call(UnitPowerMax, "player", 0))
@@ -323,19 +365,21 @@ local function Character()
     local _, race = Call(UnitRace, "player")
     local _, build = Call(GetBuildInfo)
     ns.char.goblinEyeCharacter = {version=1, capturedAt=time(), build=Text(build),
-        locale=Text(Call(GetLocale)), race=Text(race), realm=Text(Call(GetRealmName)), stats=stats,
+        locale=Text(Call(GetLocale)), race=Text(race), realm=(Text(Call(GetRealmName)) or "") ~= "" and Text(Call(GetRealmName)) or nil, stats=stats,
         talents=Talents(), buffs={status=auraStatus, records=buffs}}
+    sessionSheet = ns.char.goblinEyeCharacter
+    return next(stats) ~= nil
 end
 local function Quests()
-    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return end
+    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return false end
     local ids = C_QuestLog and Call(C_QuestLog.GetAllCompletedQuestIDs)
-    if type(ids) ~= "table" then return end
+    if type(ids) ~= "table" then return false end
     local completed, count = {}, 0
     for _, id in ipairs(ids) do
         id = Number(id)
-        if not id or id <= 0 or id % 1 ~= 0 then return end
+        if not id or id <= 0 or id % 1 ~= 0 then return false end
         if not completed[id] then count=count+1; completed[id]=true end
-        if count > 100000 then return end
+        if count > 100000 then return false end
     end
     ns.char.goblinEyeQuests = {version=1, capturedAt=time(), completed=completed}
 end
@@ -347,10 +391,31 @@ local function Count(v, maximum)
     v = Number(v)
     if v and v >= 0 and v % 1 == 0 and v <= maximum then return v end
 end
+-- The legacy log row for the same index, used only when it names the same quest.
+local function LegacyTitle(index)
+    if type(GetQuestLogTitle) ~= "function" then return end
+    local ok, _, level, _, _, _, complete, _, questID = pcall(GetQuestLogTitle, index)
+    if ok then return Plain(level), Plain(complete), Plain(questID) end
+end
+-- Some clients return level 0 and an empty objective table before quest data
+-- loads. Level 0 is unknown; an empty table needs the legacy leaderboard count.
+local function LegacyObjectives(index, row)
+    local count = Count(Call(GetNumQuestLeaderBoards, index), 100)
+    if count == nil then return end
+    row.objectives.reportedCount = count
+    row.objectives.source = "legacy_leaderboard"
+    row.objectives.status = count > 20 and "partial" or "recorded"
+    for i=1,math.min(count,20) do
+        local text, kind, finished = Call(GetQuestLogLeaderBoard, i, index)
+        local item = {index=i, text=Text(text), type=Text(kind), finished=Bool(finished)}
+        if not item.text or item.finished==nil then row.objectives.status="partial" end
+        row.objectives.records[#row.objectives.records+1]=item
+    end
+end
 -- Read only the accepted log. Never expand headers, select quests, or infer
 -- turn-in readiness from objective counts. Missing/secret APIs stay unknown.
 local function ActiveQuests()
-    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return end
+    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return false end
     local Q = C_QuestLog
     local entries, total = Call(Q and Q.GetNumQuestLogEntries)
     entries, total = Count(entries, 500), Count(total, 100)
@@ -369,12 +434,21 @@ local function ActiveQuests()
                 elseif not header then
                     if not id or id == 0 or seen[id] or #capture.entries >= 100 then capture.status="partial" else
                         seen[id] = true
-                        local row = {questID=id, title=Text(info.title), level=Count(info.level,1000),
+                        local legacyLevel, legacyComplete, legacyID = LegacyTitle(index)
+                        local legacy = Count(legacyID, 99999999) == id
+                        local level = Count(info.level,1000)
+                        if (level == nil or level == 0) and legacy then level = Count(legacyLevel,1000) end
+                        if level == 0 then level = nil end
+                        local row = {questID=id, title=Text(info.title), level=level,
                             readyForTurnIn=Bool(Call(Q.ReadyForTurnIn,id)),
                             complete=Bool(Call(Q.IsComplete,id)), failed=Bool(Call(Q.IsFailed,id)),
                             objectives={status="not_recorded",records={}}}
+                        if legacy and row.complete == nil and legacyComplete == 1 then row.complete = true end
+                        if legacy and row.failed == nil and legacyComplete == -1 then row.failed = true end
                         local objectives = Call(Q.GetQuestObjectives,id)
-                        if type(objectives)=="table" then
+                        if type(objectives)~="table" or #objectives==0 then
+                            if legacy then LegacyObjectives(index, row) end
+                        else
                             row.objectives.status="recorded"
                             for i, objective in ipairs(objectives) do
                                 if i>20 then row.objectives.status="partial"; break end
@@ -397,10 +471,11 @@ local function ActiveQuests()
         if total == nil or total ~= #capture.entries then capture.status="partial" end
     end
     ns.char.goblinEyeQuestLog=capture
+    return capture.status == "recorded"
 end
 -- A starting-point observation on login/save only; no movement events or timer.
 local function Location()
-    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return end
+    if not ns.char or (InCombatLockdown and InCombatLockdown()) then return false end
     local M = C_Map
     local map = Count(Call(M and M.GetBestMapForUnit,"player"),99999999)
     if map == 0 then map=nil end
@@ -414,22 +489,38 @@ local function Location()
     ns.char.goblinEyeLocation={version=1,capturedAt=time(),build=Text(build),
         status=x and "recorded" or (map or zone) and "partial" or "not_recorded",
         uiMapID=map,x=x,y=y,zone=zone,subZone=subzone}
+    return ns.char.goblinEyeLocation.status == "recorded"
 end
 local sheetQueued, questsQueued = false, false
-local function SheetSoon(unit)
+SheetSoon = function(unit)
     if unit and unit ~= "player" then return end
     if sheetQueued or not C_Timer or not C_Timer.After then return end
     sheetQueued = true
-    C_Timer.After(1, function() sheetQueued=false; Character() end)
+    C_Timer.After(1, function() sheetQueued=false; sessionSheet=nil; Observe("sheet", Character) end)
 end
 local function QuestsSoon()
     if questsQueued or not C_Timer or not C_Timer.After then return end
     questsQueued = true
-    C_Timer.After(1, function() questsQueued=false; Quests(); ActiveQuests() end)
+    C_Timer.After(1, function() questsQueued=false; Observe("quests", Quests); Observe("quest_log", ActiveQuests) end)
 end
-ns.On("PLAYER_ENTERING_WORLD", function() SheetSoon(); QuestsSoon(); Location() end)
--- Synchronous capture before SavedVariables flush, including /reload.
-ns.On("PLAYER_LOGOUT", function() Quests(); ActiveQuests(); Location() end)
+ns.On("PLAYER_ENTERING_WORLD", function() SheetSoon(); QuestsSoon(); Observe("location", Location) end)
+local function SaveObservations()
+    if not ns.char then return end
+    -- Alts warns that gear and stats can already be empty or zero at logout.
+    -- Preserve earlier observations and identify an unfinished refresh.
+    if sheetQueued then CountResult("sheet_pending") end
+    if next(pending) or next(waiting) then CountResult("item_pending") end
+    ns.char.goblinEyeSave = {savedAt=time(), baseUpdated=ns.char.updated, diagnostics=counters,
+        gear=sessionGear ~= nil and sessionGear == ns.char.goblinEyeGear,
+        sheet=not sheetQueued and sessionSheet ~= nil and sessionSheet == ns.char.goblinEyeCharacter}
+    Observe("quests", Quests); Observe("quest_log", ActiveQuests); Observe("location", Location)
+    CountResult("save_ok")
+end
+-- Alts registers its own logout timestamp handler during StartCharacter on
+-- login. Register after it so baseUpdated is the exact value written by Alts.
+ns.On("PLAYER_LOGIN", function()
+    ns.On("PLAYER_LOGOUT", SaveObservations)
+end)
 ns.On("PLAYER_EQUIPMENT_CHANGED", function() SheetSoon() end)
 ns.On("PLAYER_LEVEL_UP", function() SheetSoon() end)
 ns.On("TRAIT_CONFIG_UPDATED", function() SheetSoon() end)

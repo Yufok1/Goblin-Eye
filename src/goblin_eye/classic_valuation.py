@@ -173,17 +173,30 @@ def ranking(c, roster_sql, args, dataset, minimum, include_unvalued, limit, offs
 
 
 def coverage(c, build):
-    row = c.execute(f"""WITH roster AS (
-        SELECT DISTINCT w.entity_id npc_id FROM world_entity_facts w JOIN research_datasets d ON d.id=w.dataset_id
+    # Same counts as SERVICE and MATCH per NPC, computed once as sets. CROSS
+    # JOINs start from the selected datasets, so superseded rows are not read.
+    row = c.execute("""WITH roster AS (
+        SELECT DISTINCT w.entity_id npc_id FROM research_datasets d CROSS JOIN world_entity_facts w ON d.id=w.dataset_id
         WHERE w.entity_type='npc' AND ((:build IS NULL AND d.active=1) OR d.game_build=:build)
-    ), eligible AS (SELECT r.npc_id,{SERVICE} service_npc FROM roster r)
+    ), service AS (
+        SELECT DISTINCT v.npc_id FROM research_datasets d CROSS JOIN catalog_npc_services v ON v.dataset_id=d.id
+        CROSS JOIN world_entity_facts w ON w.dataset_id=v.dataset_id AND w.entity_type='npc' AND w.entity_id=v.npc_id
+        WHERE ((:build IS NULL AND d.active=1) OR d.game_build=:build)
+        AND json_extract(w.attributes_json,'$.catalog_metadata_source') IN ('classicdb','game')
+        AND (v.sells>0 OR length(trim(v.trains))>0 OR lower(v.services) LIKE '%vendor%'
+        OR lower(v.services) LIKE '%trainer%')
+    ), names AS MATERIALIZED (
+        SELECT DISTINCT w.entity_id npc_id, w.name FROM research_datasets d CROSS JOIN world_entity_facts w ON d.id=w.dataset_id
+        WHERE w.entity_type='npc' AND w.name IS NOT NULL AND ((:build IS NULL AND d.active=1) OR d.game_build=:build)
+    ), eligible AS (SELECT r.npc_id, r.npc_id IN (SELECT npc_id FROM service) service_npc FROM roster r)
     SELECT count(*) FILTER (WHERE n.npc_id IS NOT NULL) indexed_with_classic_template,
         count(*) FILTER (WHERE n.npc_id IS NULL) indexed_missing_classic_template,
         count(*) FILTER (WHERE service_npc) catalog_service_npcs,
         count(*) FILTER (WHERE NOT service_npc AND n.npc_id IS NOT NULL) non_service_with_classic_template,
         count(*) FILTER (WHERE NOT service_npc AND n.npc_id IS NULL) non_service_missing_classic_template
     FROM eligible e LEFT JOIN classic_npc n ON n.npc_id=e.npc_id AND n.dataset_id IN (
-        SELECT id FROM research_datasets WHERE active=1 AND dataset_key='classic-world') AND {MATCH}""",
+        SELECT id FROM research_datasets WHERE active=1 AND dataset_key='classic-world')
+        AND EXISTS (SELECT 1 FROM names m WHERE m.npc_id=n.npc_id AND m.name=n.name COLLATE NOCASE)""",
         {"build": build}).fetchone()
     return dict(row)
 

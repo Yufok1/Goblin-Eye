@@ -11,9 +11,22 @@ from datetime import datetime, timezone
 from typing import Any
 
 from goblin_eye.repository import Database
+from goblin_eye.character_capture import export_freshness, character_realm
 
 SLOT_NAMES = dict(enumerate(('Head','Neck','Shoulder','Shirt','Chest','Waist','Legs','Feet','Wrist','Hands',
     'Finger 1','Finger 2','Trinket 1','Trinket 2','Back','Main Hand','Off Hand','Ranged','Tabard'), 1))
+
+
+def _realm(entry, char):
+    """Fill a realm missing from older snapshots and say where it came from."""
+    realm, basis = character_realm(char)
+    if entry.get('realm') is None and realm:
+        entry['realm'] = realm
+    if entry.get('realm') is not None:
+        entry['realm_basis'] = basis if entry['realm'] == realm else 'snapshot'
+        if entry['realm_basis'] == 'alts_realm_key':
+            entry['realm_note'] = ("Alts Forever's realm key, with spaces removed. "
+                                   "It may differ in spacing from the realm name in game.")
 
 
 class CharacterStore:
@@ -24,14 +37,26 @@ class CharacterStore:
         with self.database.transaction() as connection:
             rows = connection.execute("""SELECT id snapshot_id,name,NULLIF(realm,'unknown') realm,
                 NULLIF(race,'unknown') race,class_token,level,
-                imported_at,captured_at,NULLIF(game_build,'unknown') game_build,source_key,confidence FROM character_snapshots
+                imported_at,captured_at,NULLIF(game_build,'unknown') game_build,source_key,confidence,payload_json FROM character_snapshots
                 WHERE id IN (SELECT id FROM (SELECT id,ROW_NUMBER() OVER
                     (PARTITION BY character_key ORDER BY captured_at DESC,id DESC) latest FROM character_snapshots) WHERE latest=1)
                 ORDER BY id DESC""").fetchall()
+        characters = []
+        for row in rows:
+            entry = dict(row)
+            raw = entry.pop('payload_json')
+            if entry['source_key'] == 'local-alts-forever':
+                char = json.loads(raw)['character']
+                _realm(entry, char)
+                freshness = export_freshness(char)
+                if freshness.get('warning'):
+                    entry['export_warning'] = freshness['warning']
+                    entry['game_build'] = None
+            characters.append(entry)
         from goblin_eye.auction_policy import context
         return {
             "auction_context": context(self.database),
-            "characters": [dict(row) for row in rows],
+            "characters": characters,
             "identity_warning": "Character identity and capture freshness depend on the inspected source; do not merge names or realms without evidence.",
             "refresh_instructions": "Alts Forever imports automatically while the dashboard runs, after WoW saves on /reload or logout. Visit bank/mail and open profession windows before saving to record those categories. Missing categories remain unknown.",
         }
@@ -56,6 +81,10 @@ class CharacterStore:
         if result["source_key"] == "local-alts-forever":
             from goblin_eye.agent_responses import money_label
             char = result["source_payload"]["character"]
+            freshness = result['export_freshness'] = export_freshness(char)
+            if freshness.get('warning'):
+                result['export_warning'] = freshness['warning']
+                result['game_build'] = None  # historical build stays on character_stats
             from goblin_eye.item_properties import ItemProperties
             from goblin_eye.item_instances import ItemInstances, item_string
             properties, evidence = ItemProperties(self.database).get_many([i['item_id'] for i in result['items']])
@@ -63,6 +92,7 @@ class CharacterStore:
             for field in ("realm", "race", "game_build"):
                 if result[field] == "unknown":
                     result[field] = None
+            _realm(result, char)
             for item in result["items"]:
                 item.update(quantity=1, enchant_id=None, random_suffix=None,
                             item_link=char.get("gear", {}).get(str(item["slot_id"])))
@@ -82,20 +112,29 @@ class CharacterStore:
                     item['enchant_id']=int(enchant) if enchant else 0
                     if item['enchant_id']:
                         item['enchant_evidence']=ItemProperties(self.database).enchant(item['enchant_id'])
-                    observed=ItemInstances(self.database).page(item['item_id'],item_link=item['item_link'],
-                        namespace=result['source_payload']['namespace'],known_at=result['imported_at'],limit=10)['records']
-                    # Never silently choose between observations from different builds.
-                    selected=ItemInstances(self.database).page(item['item_id'],item_link=item['item_link'],
-                        namespace=result['source_payload']['namespace'],game_build=result['game_build'],known_at=result['imported_at'],limit=1)['records'] if result.get('game_build') else observed
-                    if len({v['game_build'] for v in selected})==1 and selected:
+                    instances = ItemInstances(self.database)
+                    args = dict(item_link=item['item_link'],namespace=result['source_payload']['namespace'],
+                                known_at=result['imported_at'],limit=1)
+                    page = instances.page(item['item_id'], game_build=result['game_build'], **args)
+                    # The query counts distinct builds for this exact link and namespace.
+                    # Without a build, retain only a single unambiguous historical observation.
+                    selected = page['records'] if page['total'] == 1 else []
+                    if freshness['gear'] != 'recorded' or freshness['sheet'] in ('stale','unconfirmed'):
+                        if page['total']:
+                            item['instance_stats_status'] = 'unverified_character_build'
+                    elif selected:
                         item['instance_stats']=selected[0]
                         item['observed_item_metadata']=selected[0].get('metadata',{})
                         if not item.get('equipped_name') and item['observed_item_metadata'].get('name'):
                             item['equipped_name']=item['observed_item_metadata']['name']
                         item['instance_stats_status']='api_reported'
                         item['instance_stats_note']='Numeric rows observed for this full item link; tooltip/effect coverage and enchant API semantics must be checked separately.'
-                    elif observed:
-                        item['instance_stats_status']='different_observed_build' if result.get('game_build') else 'conflicting_observed_builds'
+                        if not result.get('game_build'):
+                            item['instance_stats_note']='Historical exact-link observation only. Character build unknown.'
+                    elif page['total'] > 1:
+                        item['instance_stats_status']='conflicting_observed_builds'
+                    elif result['game_build'] and instances.page(item['item_id'], **args)['total']:
+                        item['instance_stats_status']='different_observed_build'
                 conflicts=[]
                 for field in ('quality','required_level','item_level'):
                     assertions={view:p[field] for view,p in item['item_properties'].items() if p.get(field) is not None}
@@ -105,7 +144,7 @@ class CharacterStore:
                 for conflict in conflicts:
                     field={'quality':'quality_id','item_level':'item_level','required_level':'required_level'}[conflict['field']]
                     observed_value=item.get('observed_item_metadata',{}).get(field)
-                    if observed_value is not None:
+                    if observed_value is not None and result.get('game_build'):
                         conflict['equipped_comparison_uses']={'value':observed_value,'field':field,'basis':'current-build client observation for exact link'}
                 stat_fields=set().union(*(p.get('stats',{}) for p in item['item_properties'].values()))
                 for field in sorted(stat_fields):
@@ -122,7 +161,11 @@ class CharacterStore:
                 "status":"equipped" if slot in by_slot else "recorded_empty" if str(slot) in gear and gear[str(slot)] is None else "not_recorded",
                 "item_id":by_slot[slot]['item_id'] if slot in by_slot else None} for slot,name in SLOT_NAMES.items()]
             capture=char.get('goblinEyeGear')
-            if capture:
+            mismatched=set(freshness.get('mismatched_slots') or [])
+            for slot in result['equipment_slots']:
+                if slot['slot_id'] in mismatched:
+                    slot['export_mismatch']=True
+            if freshness['gear'] == 'recorded':
                 for slot in result['equipment_slots']:
                     saved=capture['slots'].get(str(slot['slot_id']))
                     if saved is False and slot['slot_id'] not in by_slot:
@@ -130,6 +173,7 @@ class CharacterStore:
                     slot['captured_at']=datetime.fromtimestamp(capture['capturedAt'],timezone.utc).isoformat()
             from goblin_eye.character_capture import sheet, COMPARISON_POLICY
             result['character_stats']=sheet(char,result['raw_reference'],talent_limit,talent_offset)
+            result['character_stats']['freshness'] = freshness['sheet']
             from goblin_eye.quest_capture import location, active_quests
             result['saved_location']=location(char,result)
             log=active_quests(char,result,limit=1)
@@ -144,6 +188,17 @@ class CharacterStore:
                 "timestamp_basis": "addon bankAt Unix seconds" if field == "bank" and char.get("bankAt") else "no category-specific timestamp"}
                 for field in ("bags", "gear", "bank", "mail", "recipes", "profs", "reps")}
             result["coverage"]["mail"]["completeness"] = "unknown"
+            if isinstance(char.get("recipes"), dict):
+                # Alts recipesAt is the profession skill when the window was
+                # read. It is not a timestamp or a completeness guarantee.
+                skills = char.get("recipesAt")
+                result["coverage"]["recipes"]["by_profession"] = {
+                    name: {"saved_recipe_count": len(rows),
+                           "skill_at_capture": skills.get(name) if isinstance(skills, dict) else None}
+                    for name, rows in char["recipes"].items() if isinstance(rows, dict)}
+            if freshness['gear'] == 'recorded':
+                result['coverage']['gear'].update(captured_at=freshness['gear_captured_at'],
+                                                timestamp_basis='matching full-slot gear capture')
             result["coverage"]["mail"]["status"] = "recorded_empty_completeness_unknown" if char.get("mail") == {} else result["coverage"]["mail"]["status"]
             quests=self.quests(snapshot_id,limit=1)
             result['quest_completion']={k:quests.get(k) for k in
@@ -161,14 +216,25 @@ class CharacterStore:
             blockers=[g for g in gaps if 'exact_full_link_stats_not_captured' in g['issues']]
             blocking_reasons=[]
             if blockers: blocking_reasons.append('equipped_full_link_capture_missing')
-            if result['character_stats']['status']=='not_recorded': blocking_reasons.append('character_sheet_capture_missing')
+            if freshness['gear'] != 'recorded':
+                blocking_reasons.append('gear_export_' + freshness['gear'])
+            if freshness['sheet'] in ('stale','unconfirmed'):
+                blocking_reasons.append('character_sheet_' + freshness['sheet'])
+            if not result.get('game_build'):
+                blocking_reasons.append('character_build_unknown')
+            if not result['character_stats'].get('stats'): blocking_reasons.append('character_sheet_capture_missing')
             result['research_preflight']={'equipment_gaps':gaps,
                 'audit_readiness':'blocked' if blocking_reasons else 'ready_for_source_qualified_comparison',
                 'blocking_reasons':blocking_reasons,
                 'blocking_slots':[g['slot_name'] for g in blockers],
                 'unrecorded_slots':[s['slot_name'] for s in result['equipment_slots'] if s['status']=='not_recorded'],
+                'mismatched_slots':[SLOT_NAMES.get(s,str(s)) for s in sorted(set(freshness.get('mismatched_slots') or []))],
+                'slot_lists':'blocking_slots: equipped items without an exact-link capture. mismatched_slots: slots where '
+                    'the exported gear differs from the Alts gear record, including slots that are now empty. '
+                    'unrecorded_slots: no item in the Alts gear record.',
                 'quest_completion_status':quests['status'],'quest_freshness':quests.get('freshness'),
-                'effective_character_totals':result['character_stats']['status'],
+                'export_warning':freshness.get('warning'),
+                'effective_character_totals':freshness['sheet'] if freshness['sheet'] != 'recorded' else result['character_stats']['status'],
                 'talents_status':result['character_stats'].get('talents',{}).get('status','not_recorded'),
                 'instructions':'If audit_readiness is blocked, diagnose capture/source health and report the blocking slots before broad upgrade research; do not launch another full conditional gear audit unless the user explicitly wants it. Current-build exact-link observations take precedence for equipped totals; static conflicts remain visible. Never subtract spell_damage from spell_power or Shadow resistance from Shadow damage. For crafted targets read get_recipe_evidence and learning_plan, page teaching-item acquisition, and verify crafter/skill/material availability. No manual tooltip hover or rescan is needed. Unknown fields stay unknown.'}
         from goblin_eye.auction_policy import context
@@ -238,6 +304,7 @@ class CharacterStore:
         if value is None: raise ValueError('Character snapshot not found')
         equipped=[i for i in value['items'] if i['location']=='equipped']
         return dict(records=equipped[offset:offset+limit],total=len(equipped),limit=limit,offset=offset,
+            export_freshness=value.get('export_freshness'),
             item_property_evidence=value.get('item_property_evidence',{}),
             interpretation='Exact saved equipment observations; API stats, static base views and enchant assertions remain separate. Missing stats are unknown, not zero.')
 

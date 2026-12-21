@@ -42,6 +42,7 @@ const TMP_DIR = path.join(HERE, 'tmp'); // prompt files for agents that read the
 
 const Research = require('./research');
 const {SnapshotWriter} = require('./publisher');
+const Files = require('./fs-retry');
 const {shouldBeat, noteActivity, activitySnapshot} = require('./activity');
 const {findReply} = require('./speech');
 const {CompanionClient} = require('./companion-client');
@@ -247,10 +248,11 @@ function saveState() {
 function log(...parts) {
   const line = `[${new Date().toISOString()}] ${parts.join(' ')}`;
   console.log(line);
-  try { fs.appendFileSync(LOG_FILE, line + '\n'); } catch {}
+  try { Files.appendBounded(LOG_FILE, line + '\n'); } catch {}
 }
 
-const { pad3, chatKey, sessKey, SILENT_WAV, jobsFromStrip } = P;
+const { pad3, chatKey, sessKey, SILENT_WAV } = P;
+const receiveStrip = P.createStripReceiver();
 const slotNumber = id => P.slotNumber(id, SLOTS);
 const alreadyHandled = job => P.alreadyHandled(state, job);
 const markHandled = job => P.markHandled(state, job);
@@ -258,7 +260,7 @@ const markHandled = job => P.markHandled(state, job);
 function atomicWrite(file, content) {
   const tmp = file + '.tmp';
   fs.writeFileSync(tmp, content);
-  fs.renameSync(tmp, file);
+  Files.renameSync(tmp, file);
 }
 
 // Stop a run and whatever it spawned (an npm launcher runs the real binary as a
@@ -711,14 +713,14 @@ function runJob(job) {
   const systemShort = P.systemPrompt(ctx, '') + themeGuide;
   const promptFile = path.join(TMP_DIR, `prompt-${job.id}-${Date.now().toString(36)}.txt`);
   const diagnosticFile = agentId === 'agy' ? promptFile + '.agy.log' : null;
-  const input = agent.input({ prompt: job.text, conversation, system, systemShort, resume, cfg: acfg });
+  const input = agent.input({ cwd, prompt: job.text, conversation, system, systemShort, resume, cfg: acfg });
   if (input.promptFile !== undefined) {
     try { fs.mkdirSync(TMP_DIR, { recursive: true }); fs.writeFileSync(promptFile, input.promptFile); }
     catch (e) { finish(job, 'error', `Could not write the prompt file ${promptFile}: ${e.message}`); return; }
   }
   let args,env;
   try {
-    args = [...cmd.args, ...agent.args({cfg: acfg, resume, cwd, system, systemShort, promptFile,prompt: job.text, conversation, timeoutMs: cfg.timeoutMs})];
+    args = [...cmd.args, ...agent.args({cfg: acfg, resume, cwd, system, systemShort, input, promptFile,prompt: job.text, conversation, timeoutMs: cfg.timeoutMs})];
     if (diagnosticFile) { fs.mkdirSync(TMP_DIR, {recursive:true}); args.push('--log-file', diagnosticFile); }
     env = agent.env({ ...process.env }, acfg);
   } catch(e) {finish(job,'error',`${agent.name} launch configuration failed: ${e.message}`);return;}
@@ -1041,7 +1043,8 @@ function startCapture() {
     if (ev.warn) { log('capture:', ev.warn); return; }
     if (ev.error) { log('capture error:', ev.error); return; }
     if (typeof ev.id === 'number') {
-      const jobs = jobsFromStrip(ev.id, ev.text);
+      const jobs = receiveStrip(ev.id, ev.text);
+      if (!jobs.length) return;
       log(`strip #${ev.id}: ${jobs.length} message(s)`);
       for (const job of jobs) submit(job);
     }

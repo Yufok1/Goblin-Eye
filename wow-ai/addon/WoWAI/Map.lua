@@ -341,6 +341,51 @@ local function NavPoint()
 	return l, l.points[n.index], n.index
 end
 
+-- Quest state stays inside the navigator. Refresh it on log changes or a new stop.
+local checkedPoint, questDone, questProgress
+local loopCompletions = setmetatable({}, { __mode = "k" })
+local function QuestStatus(p)
+	local q = C_QuestLog
+	if not q or not p.questID then return end
+	if p.advance == "pickup" then
+		if q.IsOnQuest then return q.IsOnQuest(p.questID) == true end
+		for i = 1, q.GetNumQuestLogEntries() do
+			local entry = q.GetInfo(i)
+			if entry and not entry.isHeader and entry.questID == p.questID then return true end
+		end
+	elseif p.advance == "objective" then
+		if q.IsOnQuest and not q.IsOnQuest(p.questID) then return end
+		local objectives = q.GetQuestObjectives(p.questID)
+		local obj = objectives and objectives[p.objectiveIndex]
+		if not obj then return end
+		local have, need = obj.numFulfilled, obj.numRequired
+		if type(have) == "number" and type(need) == "number" and need > 0 then
+			return obj.finished == true or (obj.finished == nil and have >= need), string.format("%d/%d", have, need)
+		end
+		return obj.finished == true
+	end
+end
+
+local function ShowStopTooltip()
+	local layer, point, index = NavPoint()
+	if not layer then return end
+	GameTooltip:SetOwner(nav, "ANCHOR_BOTTOM")
+	GameTooltip:ClearLines()
+	GameTooltip:AddLine(string.format("%d/%d  %s", index, #layer.points, point[4] ~= "" and point[4] or layer.title))
+	if point.instructions and point.instructions ~= "" then
+		GameTooltip:AddLine(point.instructions, 1, 1, 1, true)
+	end
+	if point == checkedPoint and questProgress then GameTooltip:AddLine(questProgress, 1, 1, 1) end
+	local action = point.advance == "manual" and "Right-click when done." or "Right-click to skip."
+	GameTooltip:AddLine(action .. " Drag to move. /wow-ai map for options.", 0.7, 0.7, 0.7, true)
+	GameTooltip:Show()
+end
+
+local function HideStopTooltip(self)
+	if self.hovered then GameTooltip:Hide() end
+	self.hovered = nil
+end
+
 local function BuildNavigator()
 	nav = CreateFrame("Frame", "WoWAINavigator", UIParent, "BackdropTemplate")
 	local width = math.min(420, UIParent:GetWidth() - 16)
@@ -379,12 +424,11 @@ local function BuildNavigator()
 	nav.text:SetWordWrap(true)
 	nav.text:SetNonSpaceWrap(true)
 	nav:SetScript("OnEnter", function(self)
-		GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-		GameTooltip:AddLine("Route")
-		GameTooltip:AddLine("Drag to move, right-click to skip this stop. /wow-ai map for options.", 1, 1, 1, true)
-		GameTooltip:Show()
+		self.hovered = true
+		ShowStopTooltip()
 	end)
-	nav:SetScript("OnLeave", function() GameTooltip:Hide() end)
+	nav:SetScript("OnLeave", HideStopTooltip)
+	nav:SetScript("OnHide", HideStopTooltip)
 	nav:SetScript("OnUpdate", function(self, elapsed)
 		self.t = (self.t or 0) + elapsed
 		if self.t < 0.1 then return end
@@ -400,6 +444,17 @@ function M.UpdateNavigator()
 	if not nav then BuildNavigator() end
 	nav:Show()
 	local title = string.format("%d/%d  %s", i, #l.points, p[4] ~= "" and p[4] or l.title)
+	if checkedPoint ~= p then
+		checkedPoint = p
+		questDone, questProgress = Try(QuestStatus, p)
+		if l.loop then
+			-- A persistent quest flag can advance this stop only once until it clears.
+			local previouslyDone = loopCompletions[p]
+			loopCompletions[p] = questDone or nil
+			questDone = questDone and not previouslyDone
+		end
+		if nav.hovered then ShowStopTooltip() end
+	end
 	local dist, bearing = Heading(p)
 	local detail = l.title
 	if not dist and type(bearing) == "string" then
@@ -411,12 +466,14 @@ function M.UpdateNavigator()
 		if facing and bearing then nav.arrow:SetRotation(bearing - facing) else nav.arrow:SetRotation(0) end
 		if dist then detail = string.format("%d yd  |cffaaaaaa%s|r", math.floor(dist + 0.5), l.title) end
 	end
+	if questProgress then detail = questProgress .. "  " .. detail end
 	if nav.title:GetText() ~= title or nav.text:GetText() ~= detail then
 		nav.title:SetText(title)
 		nav.text:SetText(detail)
 		nav:SetHeight(math.max(54, math.ceil(nav.title:GetStringHeight() + nav.text:GetStringHeight()) + 22))
 	end
-	if dist and dist <= ARRIVE_YARDS then
+	if questDone or (not p.advance and dist and dist <= ARRIVE_YARDS) then
+		questDone = false
 		Try(PlaySound, SOUNDKIT and SOUNDKIT.MAP_PING or 3175)
 		M.Step(1, true)
 	end
@@ -462,6 +519,7 @@ end
 ---------------------------------------------------------------------------
 
 local function LayerKey(l)
+	-- Instructions and completion rules can be revised without restarting the route.
 	local parts = { l.title or "", tostring(l.ordered), tostring(l.loop), #(l.points or {}) }
 	for _, p in ipairs(l.points or {}) do parts[#parts + 1] = table.concat({ p[1], p[2], p[3], p[4] }, ",") end
 	return table.concat(parts, ";")
@@ -482,16 +540,28 @@ function M.Sync(m)
 	end
 	mdb.map = { epoch = m.epoch, version = tonumber(m.version) or 0, layers = layers }
 	-- Drop navigation that points at a layer that is gone.
-	if mdb.nav and not FindLayer(mdb.nav.layer) then mdb.nav = nil end
+	local lost = mdb.nav and not FindLayer(mdb.nav.layer)
+	if lost then mdb.nav = nil end
+	local here = PlayerOnContinent()
+	local function Startable(l)
+		return l.ordered and #l.points > 0 and (not here or ContinentOf(l.points[1][1]) == here)
+	end
+	-- The route the agent just drew is the one the player asked for: the arrow moves to
+	-- the first new or changed route on the player's continent, at its first stop, even
+	-- when the player is partway through another route.
+	local started
 	for _, l in ipairs(changed) do
 		mdb.hidden[l.name] = nil
 		Print(string.format("%s: %d point(s)%s. Open the map (M) to see it.", l.title or l.name, #l.points, l.ordered and ", route" or ""))
-		-- A new or changed route on the player's continent starts navigation at its first
-		-- stop, unless the player is already following another route.
-		local here = PlayerOnContinent()
-		local free = not mdb.nav or mdb.nav.layer == l.name
-		if l.ordered and #l.points > 0 and free and (not here or ContinentOf(l.points[1][1]) == here) then
+		if not started and Startable(l) then
 			mdb.nav = { layer = l.name, index = 1 }
+			started = true
+		end
+	end
+	-- A reset that removed the route being followed hands the arrow to a route that is left.
+	if lost and not mdb.nav then
+		for _, l in ipairs(layers) do
+			if Startable(l) then mdb.nav = { layer = l.name, index = 1 }; break end
 		end
 	end
 	M.UpdateNavigator()
@@ -547,6 +617,9 @@ local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 ev:RegisterEvent("PLAYER_LOGIN")
 ev:RegisterEvent("SKILL_LINES_CHANGED")
+ev:RegisterEvent("QUEST_LOG_UPDATE")
+ev:RegisterEvent("QUEST_ACCEPTED")
+ev:RegisterEvent("QUEST_TURNED_IN")
 ev:SetScript("OnEvent", function(_, event, arg1)
 	if event == "ADDON_LOADED" and (arg1 == ADDON_NAME or arg1 == "Blizzard_WorldMap") then
 		DB()
@@ -557,5 +630,15 @@ ev:SetScript("OnEvent", function(_, event, arg1)
 		M.UpdateNavigator()
 	elseif event == "SKILL_LINES_CHANGED" then
 		M.Refresh()
+	elseif event == "QUEST_LOG_UPDATE" or event == "QUEST_ACCEPTED" or event == "QUEST_TURNED_IN" then
+		local _, point = NavPoint()
+		if point and point.questID then
+			checkedPoint = nil
+			if event == "QUEST_TURNED_IN" and point.advance == "turnin" and point.questID == arg1 then
+				M.Step(1)
+			else
+				M.UpdateNavigator()
+			end
+		end
 	end
 end)

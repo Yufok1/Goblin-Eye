@@ -95,6 +95,42 @@ def discovery_page(page, detail='compact'):
     return result
 
 
+# Paged tools whose list is not a discovery page: trim to the budget and
+# always state next_offset, so a page that is cut short can be resumed.
+PAGED_LISTS = {'get_market_depth': 'listings', 'get_scan_summary': 'records',
+               'search_travel_nodes': 'records', 'search_travel_edges': 'records'}
+
+
+def fit_page(value, key):
+    result = dict(value)
+    rows = list(result.get(key) or [])
+    offset = result.get('offset') or 0
+    total = result.get('total')
+    result['requested_limit'] = result.get('limit')
+    result['response_limited'] = False
+    if (key == 'listings' and isinstance(result.get('stack_distribution'), list)
+            and size(result) > MAX_RESPONSE_BYTES - 1500):
+        # The distribution is ordered by stack size; keep the first 40 sizes and say how many exist.
+        result['stack_distribution_count'] = len(result['stack_distribution'])
+        result['stack_distribution'] = result['stack_distribution'][:40]
+        result['stack_distribution_truncated'] = True
+    result[key] = rows
+    while size(result) > MAX_RESPONSE_BYTES - 1500 and len(rows) > 1:
+        rows.pop()
+        result['response_limited'] = True
+    if size(result) > MAX_RESPONSE_BYTES - 1500 and rows:
+        raise ValueError('One record exceeds the agent response budget. Narrow the query.')
+    result['returned_count'] = len(rows)
+    more = offset + len(rows) < total if isinstance(total, int) else result['response_limited']
+    result['next_offset'] = offset + len(rows) if more else None
+    if 'truncated' in result:
+        result['truncated'] = more
+    if result['response_limited']:
+        result['pagination_note'] = ('Trimmed to the 32 KB agent budget; continue from next_offset. '
+                                     'A partial page cannot establish absence.')
+    return result
+
+
 def money_label(value):
     amount = Decimal(str(value)).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
     sign = '-' if amount < 0 else ''
@@ -118,6 +154,15 @@ def with_money(value):
 
 def prepare_response(name, value, detail='compact'):
     if name == 'get_item_research' and detail != 'full': value = item_summary(value)
+    if name == 'get_economic_summary' and isinstance(value, dict) and size(value) > MAX_RESPONSE_BYTES - 2000:
+        value = deepcopy(value)
+        # observed_markets already carries the market identities.
+        value['auction_context'].pop('public_markets', None)
+        if size(value) > MAX_RESPONSE_BYTES - 2000:
+            value['market_count'] = len(value.pop('observed_markets'))
+            value['public_reference_count'] = len(value['freshness'].pop('public_references'))
+            value['response_limited'] = True
+            value['market_follow_up'] = 'Page get_source_health(section=markets) and get_source_health(section=public_references) using next_offset.'
     if name == 'get_character_snapshot' and isinstance(value, dict):
         value = deepcopy(value)
         # The same raw character was repeated at both roots. Keep the readable
@@ -141,6 +186,10 @@ def prepare_response(name, value, detail='compact'):
             value.update(requested_detail='full', response_limited=True,
                 detail_help='Full snapshot exceeds the agent budget. This response retains the requested talent page and snapshot coverage. Use focused equipment, inventory and quest tools or GET /api/characters/{snapshot_id} for full detail.')
         if detail=='compact':
+            context = value.get('auction_context', {})
+            if context.get('public_markets'):
+                context['public_market_count'] = len(context.pop('public_markets'))
+                context['public_market_follow_up'] = 'get_source_health(section=markets,offset=next_offset)'
             counts={}
             for item in value.get('items',[]):
                 if item['location']!='equipped': counts[item['location']]=counts.get(item['location'],0)+1
@@ -182,11 +231,26 @@ def prepare_response(name, value, detail='compact'):
             value['equipped_total']=len(value['items'])
             value['equipment_next_offset']=None
             value['equipment_follow_up']='get_character_equipment(snapshot_id,limit=10,offset=equipment_next_offset) for omitted equipment; get_item_variants for raw stats and full tooltip.'
-            while size(value)>MAX_RESPONSE_BYTES-2000 and value['items']:
+            while size(with_money(value))>MAX_RESPONSE_BYTES-2000 and value['items']:
+                value['response_limited']=True
                 value['items'].pop()
                 refs={i.get('instance_stats',{}).get('evidence_ref') for i in value['items']}
                 value['instance_evidence']={k:v for k,v in value['instance_evidence'].items() if k in refs}
                 value['equipment_next_offset']=len(value['items'])
+    if name=='get_character_equipment' and detail=='compact':
+        # Two slots can reference the same evidence object. Compact each
+        # record independently so pruning one cannot change another.
+        value = {**value, 'records': [deepcopy(item) for item in value['records']]}
+        for item in value['records']:
+            instance = item.get('instance_stats')
+            if instance:
+                instance.pop('stats_raw',None)
+                instance['tooltip_available'] = bool(instance.pop('tooltip',None))
+                instance['follow_up'] = 'get_item_variants(item_id, item_link, game_build) for raw stats and full tooltip'
+            enchant = item.get('enchant_evidence')
+            if enchant:
+                enchant['application_count'] = len(enchant.pop('applications',[]))
+                enchant['follow_up'] = 'get_enchant_evidence(enchant_id)'
     if name=='get_world_entity' and isinstance(value,dict) and detail=='compact':
         value=deepcopy(value)
         for fact in value.get('assertions',[]):
@@ -206,6 +270,8 @@ def prepare_response(name, value, detail='compact'):
         value = discovery_page(value, 'full')
     if name == 'list_market_scans':
         value = discovery_page(value, 'full')
+    if name in PAGED_LISTS and isinstance(value, dict) and isinstance(value.get(PAGED_LISTS[name]), list):
+        value = fit_page(value, PAGED_LISTS[name])
     if name=='get_item_research' and detail=='full' and size(value)>MAX_RESPONSE_BYTES-1500:
         value=item_summary(value)
         value.update(requested_detail='full',response_limited=True,

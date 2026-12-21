@@ -24,6 +24,18 @@ and static source assertions do not prove current in-game availability.
 
 ## Fixed population failures
 
+- Auctionator 360 can leave a single CBOR null at index zero of a serialized
+  market. The addon reads chunks starting at one. Goblin Eye accepts that
+  exact marker and still rejects other data at zero, missing chunks,
+  duplicate keys and incompatible schemas.
+- The [AHledger price table](https://ahledger.com/developers) now adds
+  provider buy and market prices after the sales estimate. In the extended
+  format a blank market price takes the median, then a blank buy price takes
+  the market price. See `provider_buy_price_copper` and
+  `provider_market_price_copper` in history metrics. Older eight- and
+  nine-field tables have no such prices. Provider estimates and local listing
+  minima remain separate. Future trailing fields stay in the cached table
+  until their meanings are verified.
 - AHledger can save a scan with an empty realm field. Scans missing a realm or
   faction are skipped with timestamps and missing fields in Source health;
   independently identified scans in the same file still import. Neither older

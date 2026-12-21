@@ -36,6 +36,7 @@ function Methods.IsEnabled(self) return self.enabled ~= false end
 function Methods.HookScript(self, name, fn) self.hooks[name] = self.hooks[name] or {}; table.insert(self.hooks[name], fn) end
 function Methods.RegisterEvent(self, ev) self.events[ev] = true end
 function Methods.UnregisterEvent(self, ev) self.events[ev] = nil end
+function Methods.SetScale(self, scale) self.scale = scale end
 function Methods.Show(self) self.shown = true end
 function Methods.Hide(self)
 	local was = self.shown

@@ -1,8 +1,11 @@
 """Install only Goblin Eye's owned observation extension into Alts Forever."""
 from pathlib import Path
 import hashlib
+import os
 import re
+from tempfile import NamedTemporaryFile
 from .discovery import discover_addon_paths
+from goblin_eye import diagnostics
 
 # Reviewed schema v2 and scanner contracts. Unknown releases still require review.
 # Live 1.0.1 retains DB v2, full-link slot keys, incomplete-gear return value,
@@ -19,6 +22,15 @@ REVIEWED_LINKED_PACKAGES = frozenset((
     '8c917744b8778668cf337c4584fa0dcb058d9bee49b511fbf8b650c5deef0358',  # 1.16.0
     '1bc349ea03d832307ee61c909fd02fb0c85e6d7028a5bdd0dbac66c310bb9469',  # 1.16.1
     'd8a53c7bdb295a954ec55817fc449a9039d385cfa82d6bb37b7cd311cf4c0323',  # 1.17.0
+    '86d011d7c69757efc012d327932f7b4b2eb6045e5ce9f8a47836a04a2386999b',  # 1.19.1
+    # 1.20.0 (reviewed 2026-12-19): guild bank, world buffs, cooldown picker, larger text.
+    # DB v2, ScanGear(c) -> incomplete, changed; ScanContainers(bags, out, layout, links);
+    # ItemScore(link, role) -> score; ns.On chaining and ns.disabled are unchanged, and
+    # every caller goes through ns, so the export's wrappers still apply.
+    'bb1b8fb10eeb6cc62ba7c2176ec29ce95da44ed42a81540cd34f753ded5feab5',  # 1.20.0
+    # 1.20.1 retains DB v2, chained ns.On handlers, both ScanGear results,
+    # four-argument ScanContainers and the single-result ItemScore wrapper.
+    '7af53518e64d81e6d539c100c8ecfe2b67a1ef35b7a089ae9f685e9c0ce16f54',
 ))
 
 
@@ -57,6 +69,9 @@ def validate_item_export_contract(addon: Path):
             raise ValueError(f'Unreviewed Alts Forever version {found} in {toc.name}; export extension not installed')
         versions.add(version[1])
         loaded = {line.strip() for line in text.splitlines()}
+        entries = [line.strip() for line in text.splitlines() if line.strip() and not line.lstrip().startswith('#')]
+        if 'GoblinEyeExport.lua' in loaded and (entries[-1] != 'GoblinEyeExport.lua' or entries.count('GoblinEyeExport.lua') != 1):
+            raise ValueError(f'Unexpected export load order in {toc.name}; review Alts Forever manifest')
         if not {'Core.lua', 'Gear.lua', 'Scanner.lua', 'Upgrades.lua'} <= loaded:
             raise ValueError(f'Alts Forever scanner files missing from {toc.name}; export extension not installed')
     if len(versions) != 1:
@@ -82,29 +97,55 @@ def validate_item_export_contract(addon: Path):
     return tocs
 
 
+def _replace(path, original, body):
+    """Never truncate a live addon file or overwrite a concurrent updater's changes."""
+    with NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(body)
+        if (path.read_bytes() if path.exists() else None) != original:
+            raise ValueError(f'{path.name} changed during export setup; retry after addon update')
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def install_item_export(addon: Path, helper: Path, backup_root: Path):
     addon, helper = Path(addon).resolve(), Path(helper).resolve()
     tocs = validate_item_export_contract(addon)
+    version = re.search(r'^## Version:\s*(\d+\.\d+\.\d+)\s*$', next(iter(tocs.values())), re.M)
+    diagnostics.event('package_verified', installation=diagnostics.token(addon),
+                      version=version[1][:48] if version else None, manifests=len(tocs))
     body=helper.read_bytes()
     target=addon/'GoblinEyeExport.lua'
-    if target.is_file() and target.read_bytes()!=body:
-        existing=target.read_bytes()
+    existing = target.read_bytes() if target.is_file() else None
+    if existing is not None and existing!=body:
         if not existing.startswith(b'-- Goblin Eye\'s optional observation export'):
             raise ValueError('Foreign GoblinEyeExport.lua exists; refusing to overwrite it')
-    if target.is_file() and target.read_bytes()==body and all('GoblinEyeExport.lua' in text.splitlines() for text in tocs.values()):
+    if existing==body and all('GoblinEyeExport.lua' in (line.strip() for line in text.splitlines()) for text in tocs.values()):
         return False
+    diagnostics.event('export_repair_attempt', installation=diagnostics.token(addon),
+                      helper_changed=existing!=body)
     backup=Path(backup_root)/hashlib.sha256(str(addon).encode()).hexdigest()[:12]
     backup.mkdir(parents=True,exist_ok=True)
-    for original in (*tocs,target):
-        if original.is_file():
-            raw=original.read_bytes()
+    originals = {toc:toc.read_bytes() for toc in tocs}
+    for toc, raw in originals.items():
+        if raw.decode('utf-8-sig').replace('\r\n','\n').replace('\r','\n') != tocs[toc]:
+            raise ValueError(f'{toc.name} changed during export setup')
+    for original, raw in [*originals.items(), (target,existing)]:
+        if raw is not None:
             destination=backup/(original.name+'.'+hashlib.sha256(raw).hexdigest()[:16]+'.bak')
             if not destination.exists(): destination.write_bytes(raw)
     # Copy extension first: an interrupted install cannot leave a TOC referencing a missing file.
-    target.write_bytes(body)
+    if existing != body:
+        _replace(target, existing, body)
+        diagnostics.event('export_file_installed', digest=hashlib.sha256(body).hexdigest())
     for toc,text in tocs.items():
-        if 'GoblinEyeExport.lua' not in text.splitlines():
-            toc.write_text(text.rstrip()+'\nGoblinEyeExport.lua\n',encoding='utf-8')
+        if 'GoblinEyeExport.lua' not in (line.strip() for line in text.splitlines()):
+            raw = originals[toc]
+            newline = b'\r\n' if b'\r\n' in raw else b'\n'
+            _replace(toc, raw, raw + (b'' if raw.endswith(b'\n') else newline) + b'GoblinEyeExport.lua' + newline)
+            diagnostics.event('manifest_repaired', manifest=toc.name)
     return True
 
 def ensure_item_exports(project_root: Path, saved_paths=()):
@@ -118,8 +159,15 @@ def ensure_item_exports(project_root: Path, saved_paths=()):
     results=[]
     addons=set(discover_addon_paths('AltsForever','AltsForever_Camelot.toc',candidates))
     addons.update(discover_addon_paths('AltsForever','AltsForever.toc',candidates))
+    errors = []
     for addon in sorted(addons,key=str):
-        changed=install_item_export(addon,Path(project_root)/'integrations/alts-forever/GoblinEyeExport.lua',
-                                    Path(project_root)/'data/addon-backups')
-        results.append({'addon':str(addon),'changed':changed})
+        try:
+            changed=install_item_export(addon,Path(project_root)/'integrations/alts-forever/GoblinEyeExport.lua',
+                                        Path(project_root)/'data/addon-backups')
+            results.append({'addon':str(addon),'changed':changed})
+        except (ValueError, OSError) as error:
+            diagnostics.event('export_setup_failed', installation=diagnostics.token(addon), reason=diagnostics.reason(error))
+            errors.append(str(error))
+    if errors:
+        raise ValueError(' / '.join(errors))
     return results

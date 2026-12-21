@@ -1,28 +1,85 @@
 """Verify a built release ZIP the way a recipient receives it.
 
-The portable core extracts the archive, migrates a fresh database, and drives
-both MCP entry points over stdio. Windows additionally exercises the shipped
-PowerShell and .cmd launchers. No game client, addon or network access is used.
+The portable core validates the archive independently of its manifest, extracts
+the archive, migrates a fresh database, and drives both MCP entry points over
+stdio. Windows additionally exercises the shipped PowerShell and .cmd
+launchers. No game client, addon or network access is used.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
 EMPTY_TABLES = ("character_snapshots", "auction_rows", "price_observations",
                 "research_datasets", "source_documents", "companion_entries")
-FORBIDDEN_PARTS = {"data", "tests", "scripts", ".venv", "node_modules", ".github", "__pycache__"}
+FORBIDDEN_PARTS = {
+    "data", "tests", "scripts", ".venv", "venv", "node_modules", ".git", ".github",
+    "__pycache__", ".idea", ".vscode", ".pytest_cache", ".mypy_cache", "reports",
+    "packaging", "fixtures", "characters", "tmp", "research", "mapjobs", "backups",
+    "voice-lab", "sig", "ack", "act", "ctl", "presence",
+}
 # Only rejected at the archive root, so the published web/dist stays allowed.
 FORBIDDEN_ROOTS = {"dist", "build", "releases"}
+FORBIDDEN_NAMES = {
+    ".mcp.json", ".mcp.jsonc", ".codex", ".claude", "config.json", "mcp_config.json",
+    "kilo.json", "state.json", "transcripts.json", "speech-settings.json",
+    "neural-voice.json", "bridge.lock",
+}
+EXCLUDED_PRIVATE_DOCS = {
+    "docs/HELLFIRE_FARM_HANDOFF.md",
+    "docs/LOOT_BASELINE_ACCEPTANCE.md",
+}
+EXCLUDED_SUFFIXES = {".pyc", ".pyo", ".pyd", ".db", ".sqlite", ".sqlite3", ".log", ".zip"}
+DISALLOWED_BINARY_SUFFIXES = {
+    ".exe", ".dll", ".so", ".dylib", ".bin", ".png", ".tga", ".jpg", ".jpeg",
+    ".gif", ".ico", ".bmp", ".webp", ".wav", ".mp3", ".ogg", ".flac",
+    ".woff", ".woff2", ".ttf", ".otf", ".pdf",
+}
+ALLOWED_ROOT_FILES = {
+    ".gitattributes", ".gitignore", "AGENTS.md", "CHANGELOG.md", "CLAUDE.md",
+    "CONTRIBUTING.md", "INSTALL-PYTHON.md", "LICENSE", "README.md",
+    "REQUIREMENTS.md", "SECURITY.md", "THIRD_PARTY_NOTICES.md",
+    "Run-Goblin-Eye.ps1", "Set-Goblin-Eye-Storage.ps1", "runtime-storage.json",
+    "Start-Agent.cmd", "Start-Goblin-Eye.cmd",
+    "START-HERE.md", "config.example.json", "requirements.txt",
+    "pyproject.toml", "package.json", "package-lock.json",
+    "Goblin-Eye-Chat/AGENTS.md",
+}
+ALLOWED_ROOT_TREES = (
+    "src", "migrations", "docs", "integrations/alts-forever",
+    "python", "web/src", "web/public", "web/dist",
+)
+REQUIRED_ARCHIVE_FILES = (
+    "runtime-storage.json",
+    "Set-Goblin-Eye-Storage.ps1",
+    "Run-Goblin-Eye.ps1",
+    "Start-Goblin-Eye.cmd",
+    "Start-Agent.cmd",
+    "config.example.json",
+    "integrations/alts-forever/GoblinEyeExport.lua",
+    "src/goblin_eye/__init__.py",
+    "src/goblin_eye/__main__.py",
+    "web/dist/assets/main.js",
+    "migrations/001_initial.sql",
+    "python/python.exe",
+    "python/.goblin-eye-python.json",
+    "Goblin-Eye-Chat/AGENTS.md",
+)
+PRIVATE_PATTERNS = (
+    (re.compile(rb"\\(?:Users|Documents and Settings|OneDrive)\\[^\\/\r\n]+"), "user profile path"),
+    (re.compile(rb"\\\\\\\\[A-Za-z0-9_.-]+\\\\"), "UNC network path"),
+    (re.compile(rb"/(?:Users|home|root|Volumes)/[A-Za-z0-9_.-]+/"), "absolute POSIX home path"),
+    (re.compile(rb"file:///[A-Za-z]:"), "local file URI"),
+)
 MINIMUM_TOOLS = 36
 HANDSHAKE = [
     {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
@@ -57,6 +114,14 @@ def interpreter(root: Path) -> str:
     return sys.executable
 
 
+def _python_tree_digest(target: Path) -> str:
+    entries = []
+    for path in sorted(target.rglob("*")):
+        if path.is_file() and path.name != ".goblin-eye-python.json":
+            entries.append(f"{path.relative_to(target).as_posix()}:{hashlib.sha256(path.read_bytes()).hexdigest()}")
+    return hashlib.sha256("\n".join(entries).encode()).hexdigest()
+
+
 def verify_bundled_runtime(root: Path) -> str:
     """Prove the archive's own interpreter works before anything depends on it."""
     exe = root / "python" / "python.exe"
@@ -68,6 +133,16 @@ def verify_bundled_runtime(root: Path) -> str:
     recorded = json.loads(stamp.read_text(encoding="utf-8"))
     if not recorded.get("version") or len(str(recorded.get("sha256", ""))) != 64:
         fail("the bundled runtime stamp does not record a version and archive hash")
+    pin_path = ROOT / "scripts" / "python_runtime.json"
+    if pin_path.is_file():
+        pin = json.loads(pin_path.read_text(encoding="utf-8"))
+        if recorded.get("version") != pin.get("version") or recorded.get("sha256") != pin.get("sha256"):
+            fail("the bundled runtime stamp disagrees with scripts/python_runtime.json")
+        for required_name in pin.get("required_files", ()):
+            if not (root / "python" / required_name).is_file():
+                fail(f"bundled Python runtime is missing pinned file: {required_name}")
+        if _python_tree_digest(root / "python") != pin.get("tree_sha256"):
+            fail("bundled Python runtime tree digest does not match scripts/python_runtime.json")
     # The stdlib lives in the bundled python3*.zip and SQLite in _sqlite3.pyd. If either was
     # dropped from the archive, this is where it shows up.
     environment = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
@@ -83,9 +158,143 @@ def run(command: list[str], cwd: Path, **kwargs) -> subprocess.CompletedProcess:
     return subprocess.run(command, cwd=cwd, env=environment, capture_output=True, text=True, **kwargs)
 
 
-def extract(archive_path: Path) -> Path:
+def _is_allowed_archive_relpath(rel: str) -> bool:
+    if rel in EXCLUDED_PRIVATE_DOCS:
+        return False
+    if rel == "PACKAGE-MANIFEST.json" or rel in ALLOWED_ROOT_FILES:
+        return True
+    return any(rel.startswith(f"{tree}/") for tree in ALLOWED_ROOT_TREES)
+
+
+def _verify_neutral_config_bytes(raw: bytes) -> None:
+    try:
+        settings = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"config.example.json is invalid: {exc}")
+    if settings.get("database_path") != "data/goblin-eye.db":
+        fail("config.example.json must keep a relative database_path")
+    if any(settings.get(key) for key in settings if key.endswith("_paths")):
+        fail("config.example.json must not ship configured local paths")
+    for key in ("auto_import_questiedb", "auto_import_mapzeroth", "auto_import_foreverguide",
+                "auto_import_professiondb", "auto_import_ahledger_scans", "auto_import_alts_forever",
+                "auto_discover_auctionator", "auto_sync_ahledger", "auto_sync_official"):
+        if settings.get(key) is not True:
+            fail(f"config.example.json must enable automatic import: {key}")
+    for key in ("local_faction", "local_ruleset", "local_region", "local_realm"):
+        if settings.get(key) != "unknown":
+            fail(f"config.example.json must not assert a player's market: {key}")
+
+
+def verify_archive_contents(archive_path: Path) -> tuple[dict, int]:
+    """Independently recompute archive contents/hashes and verify against manifest."""
     if not archive_path.is_file():
         fail(f"archive not found: {archive_path}. Run scripts/build_release.py first.")
+    actual: dict[str, dict[str, int | str]] = {}
+    config_bytes: bytes | None = None
+    init_bytes: bytes | None = None
+    manifest_bytes: bytes | None = None
+    seen_members: set[str] = set()
+
+    with zipfile.ZipFile(archive_path) as archive:
+        if archive.testzip() is not None:
+            fail("archive integrity")
+        for info in archive.infolist():
+            if info.is_dir():
+                continue
+            member_name = info.filename
+            if member_name in seen_members:
+                fail(f"duplicate archive member: {member_name}")
+            seen_members.add(member_name)
+            if not member_name or "\\" in member_name or member_name.startswith("/"):
+                fail(f"unsafe archive member: {member_name}")
+            posix = PurePosixPath(member_name)
+            if posix.is_absolute() or any(part in {"", ".", ".."} for part in posix.parts):
+                fail(f"unsafe archive member: {member_name}")
+            if posix.parts[0] != "Goblin-Eye" or len(posix.parts) < 2:
+                fail(f"the archive does not contain a single Goblin-Eye folder: {member_name}")
+            rel_parts = posix.parts[1:]
+            rel = "/".join(rel_parts)
+
+            if rel_parts[0] in FORBIDDEN_ROOTS:
+                fail(f"generated directory shipped in the archive: {member_name}")
+            if FORBIDDEN_PARTS.intersection(rel_parts):
+                fail(f"excluded path shipped in the archive: {member_name}")
+            if FORBIDDEN_NAMES.intersection(rel_parts):
+                fail(f"local or agent-local config shipped in the archive: {member_name}")
+            if not _is_allowed_archive_relpath(rel):
+                fail(f"disallowed or non-allowlisted path shipped in the archive: {member_name}")
+
+            raw = archive.read(member_name)
+            actual[rel] = {"bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
+
+            if rel_parts[0] != "python":
+                suffix = PurePosixPath(rel).suffix.lower()
+                if suffix in EXCLUDED_SUFFIXES or suffix in DISALLOWED_BINARY_SUFFIXES or PurePosixPath(rel).name.endswith(".egg-info"):
+                    fail(f"disallowed binary or excluded file suffix in archive: {member_name}")
+                for pattern, description in PRIVATE_PATTERNS:
+                    if pattern.search(raw):
+                        fail(f"{description} found in {member_name}")
+                try:
+                    raw.decode("utf-8")
+                except UnicodeDecodeError as exc:
+                    fail(f"{member_name} is not valid UTF-8 text: {exc}")
+
+            if rel == "config.example.json":
+                config_bytes = raw
+            elif rel == "src/goblin_eye/__init__.py":
+                init_bytes = raw
+            elif rel == "PACKAGE-MANIFEST.json":
+                manifest_bytes = raw
+
+    for required in REQUIRED_ARCHIVE_FILES:
+        if required not in actual:
+            fail(f"required archive file is missing: {required}")
+        if actual[required]["bytes"] == 0:
+            fail(f"required archive file is empty: {required}")
+
+    assert config_bytes is not None and init_bytes is not None
+    _verify_neutral_config_bytes(config_bytes)
+
+    if manifest_bytes is None:
+        fail("PACKAGE-MANIFEST.json is missing from the archive")
+    try:
+        manifest = json.loads(manifest_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        fail(f"PACKAGE-MANIFEST.json is invalid: {exc}")
+
+    manifest_files = manifest.get("files")
+    if not isinstance(manifest_files, dict):
+        fail("PACKAGE-MANIFEST.json does not contain a valid files mapping")
+
+    shipped = {name: details for name, details in actual.items() if name != "PACKAGE-MANIFEST.json"}
+    extra_in_archive = sorted(set(shipped) - set(manifest_files))
+    if extra_in_archive:
+        fail(f"archive contains files omitted from PACKAGE-MANIFEST.json: {extra_in_archive}")
+    missing_from_archive = sorted(set(manifest_files) - set(shipped))
+    if missing_from_archive:
+        fail(f"manifest lists missing file(s): {missing_from_archive}")
+
+    for name, details in manifest_files.items():
+        if not isinstance(details, dict):
+            fail(f"manifest entry is invalid: {name}")
+        if details.get("bytes") != shipped[name]["bytes"]:
+            fail(f"manifest byte count mismatch: {name}")
+        if details.get("sha256") != shipped[name]["sha256"]:
+            fail(f"manifest hash mismatch: {name}")
+
+    version_match = re.search(r'__version__\s*=\s*"([^"]+)"', init_bytes.decode("utf-8"))
+    if not version_match or manifest.get("version") != version_match.group(1):
+        fail("manifest version does not match src/goblin_eye/__init__.py in the archive")
+    if manifest.get("personal_data_included") is not False:
+        fail("manifest must record personal_data_included as false")
+    if manifest.get("wow_ai_included") or manifest.get("desktop_speech_included"):
+        fail("manifest must not claim retired chat or speech components are included")
+
+    return manifest, len(manifest_files)
+
+
+def extract(archive_path: Path) -> Path:
+    verify_archive_contents(archive_path)
     temporary = Path(tempfile.mkdtemp(prefix="goblin-eye-release-"))
     # The extraction parent deliberately contains spaces, which is how a
     # recipient's Documents folder usually looks. Archive members already carry
@@ -93,40 +302,11 @@ def extract(archive_path: Path) -> Path:
     workspace = temporary / "Goblin Eye With Spaces"
     workspace.mkdir()
     with zipfile.ZipFile(archive_path) as archive:
-        if archive.testzip() is not None:
-            fail("archive integrity")
-        names = archive.namelist()
-        for name in names:
-            relative = Path(name)
-            if relative.is_absolute() or ".." in relative.parts:
-                fail(f"unsafe archive member: {name}")
-            parts = relative.parts
-            if parts and parts[0] in FORBIDDEN_ROOTS:
-                fail(f"generated directory shipped in the archive: {name}")
-            if FORBIDDEN_PARTS.intersection(parts):
-                fail(f"excluded path shipped in the archive: {name}")
-            if relative.name == "config.json":
-                fail("a personal config.json shipped in the archive")
         archive.extractall(workspace)
     root = workspace / "Goblin-Eye"
     if not root.is_dir():
         fail("the archive does not contain a single Goblin-Eye folder")
     return root
-
-
-def verify_manifest(root: Path) -> int:
-    manifest_path = root / "PACKAGE-MANIFEST.json"
-    if not manifest_path.is_file():
-        fail("PACKAGE-MANIFEST.json is missing from the archive")
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    import hashlib
-    for name, details in manifest["files"].items():
-        target = root / name
-        if not target.is_file():
-            fail(f"manifest lists a missing file: {name}")
-        if hashlib.sha256(target.read_bytes()).hexdigest() != details["sha256"]:
-            fail(f"manifest hash mismatch: {name}")
-    return len(manifest["files"])
 
 
 def verify_fresh_install(root: Path, python: str) -> int:
@@ -176,6 +356,10 @@ def verify_mcp(root: Path, python: str, command: str, expect_write_tool: bool) -
     if any(context.get(key) != "unknown" for key in ("faction", "ruleset", "region")):
         fail("a fresh install must not assert a local market identity")
     names = {tool["name"] for tool in tools}
+    if len(tools) < MINIMUM_TOOLS:
+        fail(f"{command} exposed only {len(tools)} tools (expected at least {MINIMUM_TOOLS})")
+    if "get_source_health" not in names:
+        fail(f"{command} does not expose get_source_health")
     if expect_write_tool and "add_companion_entry" not in names:
         fail("companion-mcp does not expose companion writes")
     if not expect_write_tool and "add_companion_entry" in names:
@@ -194,7 +378,8 @@ def verify_windows_launchers(root: Path) -> None:
     if (root / ".venv").exists():
         fail("the launcher created a .venv; the bundled runtime removes that step")
     settings = json.loads((root / "config.json").read_text(encoding="utf-8"))
-    if not (settings.get("auto_import_questiedb") and settings.get("auto_import_mapzeroth")):
+    if not (settings.get("auto_import_questiedb") and settings.get("auto_import_mapzeroth")
+            and settings.get("auto_import_alts_forever")):
         fail("the launcher wrote a config.json without the automatic imports")
     # The whole tree already sits under a path containing spaces.
     protocol = "".join(json.dumps(message) + "\n" for message in HANDSHAKE)
@@ -206,6 +391,17 @@ def verify_windows_launchers(root: Path) -> None:
     if any("error" in reply or reply.get("result", {}).get("isError") for reply in replies):
         fail("Start-Agent.cmd returned a protocol or tool error from a spaced path")
 
+    ro_result = subprocess.run(launcher + ["-ReadOnlyMcp"], cwd=root, input=protocol,
+                               capture_output=True, text=True, timeout=120)
+    if ro_result.returncode != 0:
+        fail(f"Run-Goblin-Eye.ps1 -ReadOnlyMcp failed: {ro_result.stdout}{ro_result.stderr}")
+    ro_replies = [json.loads(line) for line in ro_result.stdout.splitlines() if line.strip()]
+    if len(ro_replies) != 3 or any("error" in reply or reply.get("result", {}).get("isError") for reply in ro_replies):
+        fail("Run-Goblin-Eye.ps1 -ReadOnlyMcp returned a protocol or tool error")
+    ro_names = {tool["name"] for tool in ro_replies[1]["result"]["tools"]}
+    if "get_source_health" not in ro_names or "add_companion_entry" in ro_names:
+        fail("Run-Goblin-Eye.ps1 -ReadOnlyMcp tool surface did not match read-only MCP")
+
 
 def verify_dashboard(root: Path) -> None:
     bundle = (root / "web/dist/assets/main.js").read_text(encoding="utf-8")
@@ -216,104 +412,30 @@ def verify_dashboard(root: Path) -> None:
         fail("the shipped dashboard still asserts a faction/ruleset")
 
 
-def verify_chat_installation(root: Path) -> dict:
-    """Exercise the shipped setup on a mock client, then relocate the package."""
-    node = shutil.which("node")
-    if not node:
-        fail("Node >=22.2 is required to verify the optional chat installer")
-    client = root.parent / "Mock Forever Client"
-    (client / "Interface").mkdir(parents=True)
-    (client / "WTF/Account/TEST_ACCOUNT").mkdir(parents=True)
-    (client / "WowB.exe").write_text("mock client, never executed", encoding="ascii")
-    mock_profile = root.parent / "Mock Agent Profile"
-    mock_profile.mkdir()
-    setup_env = os.environ.copy()
-    for key in ("HOME", "USERPROFILE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME",
-                "XDG_CONFIG_HOME", "XDG_DATA_HOME"):
-        setup_env[f"GOBLIN_EYE_HOST_{key}"] = str(mock_profile)
-    # Keep the mock small; the slot-pool algorithm has its own full tests.
-    example = root / "wow-ai/bridge/config.example.json"
-    config = json.loads(example.read_text())
-    config.update(slots=3, actMax=3, presenceMax=4)
-    example.write_text(json.dumps(config), encoding="utf-8")
-
-    def setup(package: Path) -> None:
-        result = subprocess.run([node, str(package / "Setup-WoWAI.js"), "--wow", str(client),
-                                 "--account", "TEST_ACCOUNT", "--agent", "codex", "--yes"],
-                                cwd=package, env=setup_env, capture_output=True, text=True, timeout=180)
-        if result.returncode:
-            fail(f"optional chat setup failed: {result.stdout}{result.stderr}")
-        cfg = json.loads((package / "wow-ai/bridge/config.json").read_text())
-        if cfg["defaultCwd"] != str(package / "Goblin-Eye-Chat"):
-            fail("chat setup kept another installation's work folder")
-        mcp = json.loads((package / "Goblin-Eye-Chat/.mcp.json").read_text())["mcpServers"]["goblin_eye"]
-        if mcp["command"] != str(package / "python/python.exe") or mcp["args"][-1] != "mcp":
-            fail("chat setup did not use its bundled interpreter and read-only MCP")
-        if str(package / "config.json") not in mcp["args"]:
-            fail("chat setup did not select this package's config")
-        protocol = "".join(json.dumps(message) + "\n" for message in HANDSHAKE)
-        result = run([mcp["command"], *mcp["args"]], package, input=protocol, timeout=120)
-        replies = [json.loads(line) for line in result.stdout.splitlines() if line.strip()]
-        if result.returncode or len(replies) != 3 or any("error" in reply for reply in replies):
-            fail("generated chat MCP connection failed the handshake")
-        if any(t["name"] == "add_companion_entry" for t in replies[1]["result"]["tools"]):
-            fail("chat setup exposed companion write tools")
-        if not (client / "Interface/AddOns/WoWAI_S003/Inbox.lua").is_file():
-            fail("reply slot addons were not installed")
-        toml = package / "Goblin-Eye-Chat/.codex/config.toml"
-        check = run([mcp["command"], "-c", "import sys,tomllib; tomllib.load(open(sys.argv[1],'rb'))", str(toml)], package, timeout=30)
-        if check.returncode:
-            fail("generated Codex TOML is invalid")
-        kilo = json.loads((package / "Goblin-Eye-Chat/kilo.json").read_text())
-        if kilo["mcp"]["goblin-eye"]["command"] != [mcp["command"], *mcp["args"]]:
-            fail("generated Kilo MCP connection differs")
-        agy = json.loads((package / "Goblin-Eye-Chat/.agents/mcp_config.json").read_text())
-        if agy["mcpServers"]["goblin-eye"] != mcp:
-            fail("generated Antigravity MCP connection differs")
-
-    setup(root)
-    override = '\n[mcp_servers.fixture-disabled]\nurl = "http://127.0.0.1:8000/mcp"\nenabled = false\n'
-    toml = root / "Goblin-Eye-Chat/.codex/config.toml"
-    with toml.open("a", encoding="utf-8") as stream:
-        stream.write(override)
-    settings = root / "wow-ai/bridge/config.json"
-    previous = json.loads(settings.read_text())
-    previous["agents"]["codex"]["model"] = "preserve-fixture-model"
-    settings.write_text(json.dumps(previous), encoding="utf-8")
-    inbox = client / "Interface/AddOns/WoWAI/Inbox.lua"
-    inbox.write_text("-- existing private reply\nWoWAI_Inbox={replies={}}\n", encoding="utf-8")
-    moved = root.with_name("Moved Goblin Eye With Spaces")
-    if root.resolve().parent != moved.resolve().parent or moved.exists():
-        fail("unexpected relocation target")
-    # A recipient may relocate by copying the extracted folder. Keeping the old
-    # copy also proves generated MCP commands actually use the new interpreter.
-    shutil.copytree(root, moved)
-    setup(moved)
-    if "existing private reply" not in inbox.read_text():
-        fail("rerunning setup erased the existing Inbox")
-    if override.strip() not in (moved / "Goblin-Eye-Chat/.codex/config.toml").read_text(encoding="utf-8"):
-        fail("rerunning setup erased an unrelated Codex MCP override")
-    updated = json.loads((moved / "wow-ai/bridge/config.json").read_text())
-    if updated["agents"]["codex"]["model"] != "preserve-fixture-model":
-        fail("rerunning setup erased the configured Codex model")
-    return {"mock_client_installation": "passed", "generated_read_only_mcp": "passed",
-            "package_relocation": "passed", "existing_inbox_preserved": "passed",
-            "existing_agent_settings_preserved": "passed"}
+def verify_alts_export_and_workspace(root: Path) -> None:
+    export_lua = root / "integrations/alts-forever/GoblinEyeExport.lua"
+    if not export_lua.is_file() or export_lua.stat().st_size == 0:
+        fail("integrations/alts-forever/GoblinEyeExport.lua is missing or empty")
+    chat_agents = root / "Goblin-Eye-Chat/AGENTS.md"
+    if not chat_agents.is_file() or chat_agents.stat().st_size == 0:
+        fail("Goblin-Eye-Chat/AGENTS.md is missing or empty")
 
 
 def main() -> int:
     archive_path = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else default_archive()
+    _, manifest_files = verify_archive_contents(archive_path)
     root = extract(archive_path)
     runtime = verify_bundled_runtime(root)
     python = interpreter(root)
-    manifest_files = verify_manifest(root)
     migrations = verify_fresh_install(root, python)
     verify_dashboard(root)
+    verify_alts_export_and_workspace(root)
     tool_count = verify_mcp(root, python, "mcp", expect_write_tool=False)
     companion_tools = verify_mcp(root, python, "companion-mcp", expect_write_tool=True)
     report = {
         "archive": archive_path.name,
         "archive_integrity": "passed",
+        "independent_archive_validation": "passed",
         "manifest_files": manifest_files,
         "bundled_runtime": runtime,
         "interpreter_used": "bundled" if python != sys.executable else "host python (bundled runtime is Windows-only)",
@@ -326,6 +448,7 @@ def main() -> int:
         "companion_tools": companion_tools,
         "neutral_local_market": "passed",
         "prebuilt_dashboard": "passed",
+        "alts_export": "passed",
         "no_ai_subscription_required_for_dashboard": True,
         "personal_data_included": False,
     }
@@ -333,7 +456,6 @@ def main() -> int:
         verify_windows_launchers(root)
         report["windows_launchers"] = "passed"
         report["paths_with_spaces"] = "passed"
-        report["optional_chat"] = verify_chat_installation(root)
     else:
         report["windows_launchers"] = "skipped: not a Windows host"
     # The version contains dots, so build the name explicitly.

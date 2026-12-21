@@ -8,12 +8,15 @@ import logging
 from pathlib import Path
 import re
 import threading
+import time
 
 from goblin_eye.repository import Database
+from goblin_eye import diagnostics
 from .base import AdapterCapability, ImportResult
 from .bounded import read_file, resilient_run
 from .lua_literals import LuaLiteralReader
 from goblin_eye.item_instances import validate_export, import_instances
+from goblin_eye.character_capture import character_realm
 
 SOURCE_KEY = "local-alts-forever"
 LIMITATIONS = (
@@ -97,6 +100,13 @@ def parse_alts_file(path: Path) -> dict:
                 _integer(slot, "equipment slot", 1, 100)
                 if link is not None and (not isinstance(link, str) or not re.search(r"\|Hitem:[1-9]\d*:", link)):
                     raise ValueError("Invalid equipment item link")
+        save = char.get('goblinEyeSave')
+        if save is not None:
+            if not isinstance(save,dict) or any(type(save.get(k)) is not bool for k in ('gear','sheet')):
+                raise ValueError('Invalid Alts export save markers')
+            _integer(save.get('savedAt'), 'export save time', 1, 253402300799)
+            if save.get('baseUpdated') is not None:
+                _integer(save['baseUpdated'], 'export base update time', 1, 253402300799)
         capture = char.get('goblinEyeGear')
         if capture is not None:
             if not isinstance(capture,dict) or not isinstance(capture.get('slots'),dict):
@@ -149,6 +159,7 @@ class AltsForeverAdapter:
         # Full names are unique only in the addon's account/region context. Never merge accounts by name.
         namespace = hashlib.sha256(str(path.resolve()).casefold().encode()).hexdigest()[:24]
         imported = records = 0
+        checks = []
         with database.write_transaction() as connection:
             connection.execute("""INSERT INTO sources(source_key,name,source_type,url,trust_rank,notes,last_success_at)
                 VALUES (?,'Alts Forever character observations','local_character_observation',?,1,?,?)
@@ -166,7 +177,9 @@ class AltsForeverAdapter:
                         return [[type(k).__name__, k, canonical(v)] for k,v in sorted(value.items(), key=lambda p:(type(p[0]).__name__, str(p[0])))]
                     return value
                 digest = hashlib.sha256(json.dumps(canonical(json.loads(body)), ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
-                if connection.execute("SELECT 1 FROM character_snapshots WHERE sha256=?", (digest,)).fetchone():
+                prior = connection.execute("SELECT id,imported_at FROM character_snapshots WHERE sha256=?", (digest,)).fetchone()
+                if prior:
+                    checks.append((prior[0],char,prior[1],False))
                     continue
                 times=[char['updated']] if char.get('updated') else []
                 times.extend(char[k]['capturedAt'] for k in ('goblinEyeCharacter','goblinEyeQuests','goblinEyeGear','goblinEyeQuestLog','goblinEyeLocation') if char.get(k))
@@ -176,10 +189,11 @@ class AltsForeverAdapter:
                 snapshot_id = connection.execute("""INSERT INTO character_snapshots(character_key,name,realm,race,class_token,
                     level,source_key,source_version,game_build,imported_at,captured_at,evidence_kind,confidence,confidence_basis,
                     raw_reference,sha256,payload_json,limitations_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (f"alts-forever:{namespace}:{name}",name,identity.get('realm') or 'unknown',identity.get('race') or 'unknown',char["class"],char["level"],SOURCE_KEY,
+                    (f"alts-forever:{namespace}:{name}",name,character_realm(char)[0] or 'unknown',identity.get('race') or 'unknown',char["class"],char["level"],SOURCE_KEY,
                      "SavedVariables v2; installed addon release not recorded",identity.get('build') or 'unknown',now,captured,"observed",0.9,
                      "Direct WoW-saved addon observation; coverage and field freshness vary, not a probability.",
                      reference,digest,body,json.dumps(LIMITATIONS))).lastrowid
+                checks.append((snapshot_id,char,now,True))
                 for slot, link in (char.get("gear") or {}).items():
                     if link is None:
                         continue
@@ -197,30 +211,56 @@ class AltsForeverAdapter:
             if imported or records:
                 connection.execute("""INSERT INTO imports(adapter_key,source_id,started_at,completed_at,status,file_name,record_count)
                     VALUES (?,?,?,?,'complete',?,?)""", (self.capability.key,source_id,now,now,str(path),records))
+        for snapshot_id, char, imported_at, new in checks:
+            diagnostics.capture(snapshot_id, char, (root.get('goblinEye') or {}).get('items',{}), imported_at, new=new)
         return ImportResult(self.capability.key, SOURCE_KEY, records, imported, LIMITATIONS)
 
 
 class AltsForeverWatcher:
-    def __init__(self, database: Database, paths: tuple[str, ...] = (), interval: int = 3):
+    def __init__(self, database: Database, paths: tuple[str, ...] = (), interval: int = 3, *, check_export=None):
         self.database, self.paths, self.interval = database, paths, max(3, interval)
+        self.check_export = check_export
+        self._next_check = time.monotonic() + 60
+        self._missing = set()
         self._signatures = {}
         self._failures = {}
         self._stop = threading.Event()
         self._thread = None
 
     def scan_once(self):
+        if self.check_export and time.monotonic() >= self._next_check:
+            self._next_check = time.monotonic() + 60
+            try:
+                self.check_export()
+            except Exception as exc:
+                diagnostics.event('export_check_error', reason=diagnostics.reason(exc))
+                logging.exception("Alts export setup unavailable; continuing saved-file imports")
         results = []
-        for path in discover_alts_files(self.paths):
+        paths = discover_alts_files(self.paths)
+        missing = ({Path(p).resolve() for p in self.paths} | set(self._signatures)) - set(paths)
+        for path in missing - self._missing:
+            diagnostics.event('save_missing', file_id=diagnostics.token(path))
+            self._signatures.pop(path,None)
+        for path in self._missing & set(paths):
+            diagnostics.event('save_returned', file_id=diagnostics.token(path))
+        self._missing = missing
+        for path in paths:
             signature = None
             try:
                 stat = path.stat()
                 signature = (stat.st_mtime_ns, stat.st_size)
                 if self._signatures.get(path) == signature:
                     continue
+                retry = path in self._failures
+                diagnostics.event('save_import_attempt', file_id=diagnostics.token(path), retry=retry,
+                                  file_saved_at=datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat())
                 results.append(AltsForeverAdapter().import_file(self.database, path))
+                diagnostics.event('save_import_complete', file_id=diagnostics.token(path), recovered=retry,
+                                  records=results[-1].records, snapshots=results[-1].snapshots)
                 self._signatures[path] = signature
                 self._failures.pop(path, None)
             except Exception as exc:
+                diagnostics.event('save_import_failed', file_id=diagnostics.token(path), reason=diagnostics.reason(exc))
                 failure = (signature, type(exc), str(exc))
                 if self._failures.get(path) != failure:
                     logging.exception("Alts Forever saved-file import failed: %s", path)

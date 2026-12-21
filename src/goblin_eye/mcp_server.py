@@ -105,7 +105,7 @@ TOOLS = [
         "description": "Read bounded local auction listings and aggregate price observations with source provenance. Use get_market_depth/get_scan_history for full local scan depth and get_price_history for immutable time windows.",
         "inputSchema": {
             "type": "object", "properties": {"item_id": {"type": "integer"}, "market_key": {"type": "string"},
-            "limit": {"type": "integer", "minimum": 1, "maximum": 500}},
+            "limit": {"type": "integer", "minimum": 1, "maximum": 25, "default": 25}},
             "additionalProperties": False,
         },
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
@@ -144,9 +144,10 @@ TOOLS = [
     },
     {
         "name": "list_cached_source_documents",
-        "description": "List exact public API responses cached locally with URL, timestamp, hash, and source.",
+        "description": "List exact public API responses cached locally with URL, timestamp, hash, and source, newest first. Page with offset; a page shorter than limit is the last.",
         "inputSchema": {"type": "object", "properties": {
-            "source_key": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 500}},
+            "source_key": {"type": "string"}, "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 50},
+            "offset": {"type": "integer", "minimum": 0}},
             "additionalProperties": False},
         "annotations": {"readOnlyHint": True, "openWorldHint": False},
     },
@@ -340,6 +341,11 @@ for tool in TOOLS:
         spec['required'] = [key for key in spec.get('required', []) if key != 'market_key']
 
 
+# Lookups by ID answer with an explicit status instead of a bare null.
+NOT_FOUND_TOOLS = frozenset({"get_character_snapshot", "get_scan_provenance", "get_recipe_evidence",
+                             "get_acquisition_evidence", "read_cached_source_document", "get_companion_entry"})
+
+
 class McpServer:
     def __init__(self, service: ResearchService, companion_writes: bool = False,
                  companion_author: str = 'agent'):
@@ -422,7 +428,7 @@ class McpServer:
             "get_market_observations": lambda: self.service.market_observations(
                 int(arguments["item_id"]) if "item_id" in arguments else None,
                 str(arguments["market_key"]) if "market_key" in arguments else None,
-                int(arguments.get("limit", 100))),
+                int(arguments.get("limit", 25))),
             "get_item_research": lambda: self.service.item(int(arguments["item_id"])),
             "calculate_trade_scenario": lambda: self.service.calculate_trade(
                 int(arguments["quantity"]), int(arguments["entry_unit_copper"]), int(arguments["exit_unit_copper"]),
@@ -431,7 +437,7 @@ class McpServer:
             "get_source_health": lambda: self.service.source_health(**arguments),
             "list_cached_source_documents": lambda: self.service.documents(
                 str(arguments["source_key"]) if "source_key" in arguments else None,
-                int(arguments.get("limit", 100))),
+                int(arguments.get("limit", 50)), int(arguments.get("offset", 0))),
             "read_cached_source_document": lambda: self._document(arguments, agent_view),
             "search_cached_source_documents": lambda: self.service.search_documents(
                 str(arguments["query"]), int(arguments.get("limit", 25)), arguments.get("source_key")),
@@ -446,6 +452,10 @@ class McpServer:
             raise ValueError(f"Unknown tool: {name}")
         result = handlers[name]()
         if not agent_view: return result
+        if result is None and name in NOT_FOUND_TOOLS:
+            return {"status": "not_found", "tool": name,
+                    "arguments": {k: v for k, v in arguments.items() if k in spec.get("properties", {})},
+                    "note": "No record has this ID in the selected database. Use the matching list or search tool to find valid IDs."}
         from goblin_eye.agent_responses import prepare_response
         return prepare_response(name, result, detail)
 

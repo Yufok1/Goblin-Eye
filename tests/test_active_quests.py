@@ -59,6 +59,40 @@ class ActiveQuestTests(unittest.TestCase):
         page=CharacterStore(self.db).active_quests(self.snapshot_id())
         self.assertEqual((page['status'],page['total']),('recorded',0))
 
+    def test_empty_objective_tables_need_a_game_count(self):
+        self.capture()
+        log=self.char['goblinEyeQuestLog']
+        log['entries'][0].update(level=0,complete=False,objectives={'status':'recorded','records':[]})
+        log['entries'][1].update(level=12,objectives={'status':'recorded','records':[],
+                                                      'reportedCount':0,'source':'legacy_leaderboard'})
+        self.import_save()
+        page=CharacterStore(self.db).active_quests(self.snapshot_id())
+        self.assertEqual(page['status'],'partial')
+        self.assertIn('capture_note',page)
+        old,confirmed,normal=page['records']
+        self.assertEqual(old['objectives_status'],'not_recorded')
+        self.assertIsNone(old['level'])
+        self.assertIsNone(old['complete'])
+        self.assertIsNone(old['ready_for_turn_in'])
+        self.assertEqual((confirmed['objectives_status'],confirmed['objectives_reported_count'],confirmed['level']),
+                         ('recorded',0,12))
+        self.assertEqual(normal['objectives_status'],'recorded')
+        snap=self.server._call('get_character_snapshot',{'snapshot_id':self.snapshot_id()})
+        self.assertEqual(snap['active_quest_log']['status'],'partial')
+
+    def test_newer_alts_zone_supersedes_exported_location(self):
+        self.capture()
+        self.char.update(zone='Felwood',updated=1791371180+3600)
+        self.import_save()
+        where=CharacterStore(self.db).get(self.snapshot_id())['saved_location']
+        self.assertEqual((where['zone'],where['latest_zone'],where['conflict']),('Fixture zone','Felwood','superseded'))
+        self.assertIn('conflict_note',where)
+        self.char.update(zone='Fixture zone')
+        self.import_save()
+        where=CharacterStore(self.db).get(self.snapshot_id())['saved_location']
+        self.assertNotIn('conflict',where)
+        self.assertEqual(where['alts_zone']['zone'],'Fixture zone')
+
     def test_invalid_observations_are_atomic(self):
         self.capture(); self.import_save(); old=self.snapshot_id()
         original=copy.deepcopy(self.char)

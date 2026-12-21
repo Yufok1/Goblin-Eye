@@ -56,14 +56,14 @@ if ($Mcp -or $ReadOnlyMcp) {
 if (-not (Test-Path -LiteralPath 'config.json')) {
     Copy-Item -LiteralPath 'config.example.json' -Destination 'config.json'
 }
-& $pythonPath -m goblin_eye init
-if ($LASTEXITCODE -ne 0) { throw 'Database initialization failed. See the error above.' }
-if ($InitializeOnly) { exit 0 }
+if ($InitializeOnly) {
+    & $pythonPath -m goblin_eye init
+    exit $LASTEXITCODE
+}
 
-$settings = Get-Content -LiteralPath 'config.json' -Raw | ConvertFrom-Json
-$dashboardUrl = 'http://{0}:{1}/' -f $settings.host, $settings.port
-Write-Host "Dashboard: $dashboardUrl"
-Write-Host 'Leave this window open while using Goblin Eye. Press Ctrl+C to stop.'
-if (-not $NoBrowser) { Start-Process $dashboardUrl }
-& $pythonPath -m goblin_eye serve
+# The server takes ownership before migration and opens the browser only
+# after binding. A replaced server exits successfully so its CMD window closes.
+$dashboardArgs = @('serve', '--initialize')
+if (-not $NoBrowser) { $dashboardArgs += '--open-browser' }
+& $pythonPath -m goblin_eye @dashboardArgs
 exit $LASTEXITCODE

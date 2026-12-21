@@ -81,6 +81,8 @@ def validate_quest_capture(char):
                     raise ValueError('Invalid objective completion flag')
             if objectives['status'] == 'not_recorded' and objectives['records']:
                 raise ValueError('Unrecorded objectives cannot contain records')
+            _count(objectives, 'reportedCount', 100)
+            _text(objectives, 'source')
         if capture['status'] == 'recorded' and capture.get('reportedQuestCount') != len(entries):
             raise ValueError('Quest log count does not match complete capture')
         if capture['status'] == 'not_recorded' and entries:
@@ -109,7 +111,28 @@ def location(char, snapshot):
     if capture:
         result.update({dest: capture.get(src) for src, dest in
                        (('zone', 'zone'), ('subZone', 'subzone'), ('uiMapID', 'ui_map_id'), ('x', 'x'), ('y', 'y'))})
+    # Alts Forever keeps its own zone name, refreshed whenever it saves. When it
+    # is newer than the export and names another zone, the export is outdated.
+    zone, updated = char.get('zone'), char.get('updated')
+    if isinstance(zone, str) and zone.strip() and len(zone) <= 200 and type(updated) is int and updated > 0:
+        observed = datetime.fromtimestamp(updated, timezone.utc).isoformat()
+        result['alts_zone'] = {'zone': zone, 'observed_at': observed, 'evidence_kind': 'observed',
+                               'basis': 'Alts Forever character record: zone name only, refreshed when Alts saves.'}
+        if not capture or (updated > capture['capturedAt'] and capture.get('zone') != zone):
+            if capture:
+                result['conflict'] = 'superseded'
+            result['latest_zone'] = zone
+            result['latest_zone_observed_at'] = observed
+            if capture:
+                result['conflict_note'] = ('Alts Forever recorded a different, newer zone. Treat the exported '
+                                           'position as outdated; the latest known zone is ' + zone + '.')
     return result
+
+
+def _unconfirmed_empty(row):
+    objectives = row.get('objectives') or {}
+    return (objectives.get('status') == 'recorded' and not objectives.get('records')
+            and objectives.get('reportedCount') is None)
 
 
 def active_quests(char, snapshot, limit=20, offset=0):
@@ -117,16 +140,38 @@ def active_quests(char, snapshot, limit=20, offset=0):
     result = evidence(capture, snapshot, 'goblinEyeQuestLog')
     raw = (capture or {}).get('entries', {})
     rows = [raw[k] for k in sorted(raw, key=int)]
+    unreliable = [row for row in rows if _unconfirmed_empty(row)]
+    if unreliable and result['status'] == 'recorded':
+        # Older exporters saved an empty objective table as recorded. Without the
+        # game's own objective count an empty table only shows nothing was read.
+        result['status'] = 'partial'
     records = []
     for row in rows[offset:offset + limit]:
         objectives = row['objectives']
-        records.append({'quest_id': row['questID'], 'title': row.get('title'), 'level': row.get('level'),
-                        'ready_for_turn_in': row.get('readyForTurnIn'), 'complete': row.get('complete'),
-                        'failed': row.get('failed'), 'objectives_status': objectives['status'],
-                        'objectives': [{dest: obj.get(src) for src, dest in
-                            (('index', 'index'), ('text', 'text'), ('type', 'type'), ('numFulfilled', 'fulfilled'),
-                             ('numRequired', 'required'), ('finished', 'finished'))}
-                            for obj in [objectives['records'][k] for k in sorted(objectives['records'], key=int)]]})
+        empty = _unconfirmed_empty(row)
+        defective = empty and row.get('level') == 0
+        record = {'quest_id': row['questID'], 'title': row.get('title'),
+                  'level': row.get('level') or None,
+                  'ready_for_turn_in': None if defective else row.get('readyForTurnIn'),
+                  'complete': None if defective else row.get('complete'),
+                  'failed': None if defective else row.get('failed'),
+                  'objectives_status': 'not_recorded' if empty else objectives['status'],
+                  'objectives': [{dest: obj.get(src) for src, dest in
+                      (('index', 'index'), ('text', 'text'), ('type', 'type'), ('numFulfilled', 'fulfilled'),
+                       ('numRequired', 'required'), ('finished', 'finished'))}
+                      for obj in [objectives['records'][k] for k in sorted(objectives['records'], key=int)]]}
+        if objectives.get('reportedCount') is not None:
+            record['objectives_reported_count'] = objectives['reportedCount']
+        if objectives.get('source'):
+            record['objectives_source'] = objectives['source']
+        if defective:
+            record['capture_note'] = ('The client returned level 0 and no objectives for this quest; '
+                                      'level, progress and readiness are unknown until a new save.')
+        records.append(record)
+    if unreliable:
+        result['capture_note'] = (f'{len(unreliable)} quest(s) were saved with an empty objective table and no '
+                                  'objective count from the game. Their objectives are unknown, not empty. '
+                                  'Install the current exporter and save in game to refresh them.')
     result.update(records=records, total=len(rows), limit=limit, offset=offset,
                   next_offset=offset+len(records) if offset+len(records)<len(rows) else None,
                   reported_quest_count=(capture or {}).get('reportedQuestCount'),
