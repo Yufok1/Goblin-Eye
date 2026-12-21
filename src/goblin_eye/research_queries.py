@@ -59,23 +59,33 @@ def world_level_sql(field):
     return f"coalesce(json_extract(w.attributes_json,'$.{field}'),{numeric})"
 
 
+def zone_name_map(database=None):
+    """UI map names: reviewed ForeverGuide labels plus QuestieDB's Forever zone comments."""
+    if database is None:
+        return dict(ZONE_NAMES)
+    from goblin_eye import zone_labels
+    with database.transaction() as c:
+        return {ui_map: name for ui_map, (name, _) in zone_labels.labels(c)['zone_names'].items()}
+
+
 def world_filters(query='', entity_type=None, min_level=None, max_level=None, ui_map_id=None, rank=None, zone=None,
                   area_id=None, dungeon=None, database=None, membership_alias='w'):
     text(query, 'query', empty=True)
     where, args = ['d.active=1'], []
+    names = zone_name_map(database) if (query.strip() or zone is not None) else {}
     if entity_type is not None:
         if entity_type not in ('npc', 'object', 'quest', 'item'):
             raise ValueError('entity_type must be npc, object, quest or item')
         where.append('w.entity_type=?'); args.append(entity_type)
     if query.strip():
-        maps = [k for k,v in ZONE_NAMES.items() if len(query.strip()) >= 3 and query.strip().casefold() in v.casefold()]
+        maps = [k for k,v in names.items() if len(query.strip()) >= 3 and query.strip().casefold() in v.casefold()]
         zone_clause = " OR " + map_filter(maps) if maps else ''
         where.append('(instr(lower(w.name),lower(?))>0 OR CAST(w.entity_id AS TEXT)=?' + zone_clause + ')')
         args.extend([query.strip(), query.strip()])
         args.extend(maps + maps)
     if zone is not None:
         text(zone, 'zone')
-        maps = [k for k,v in ZONE_NAMES.items() if zone.strip().casefold() in v.casefold()]
+        maps = [k for k,v in names.items() if zone.strip().casefold() in v.casefold()]
         if not maps:
             if dungeon is not None: raise ValueError('Unknown zone alongside dungeon; use a recognized overworld zone or omit zone')
             dungeon=zone
@@ -145,9 +155,17 @@ class ResearchQueries:
             total = c.execute('SELECT count(*)' + base, args).fetchone()[0]
             rows = c.execute('SELECT w.*,' + PROVENANCE + base +
                 ' ORDER BY w.name COLLATE NOCASE,w.entity_id,d.id LIMIT ? OFFSET ?', (*args, limit, offset)).fetchall()
-        return dict(records=[expand(r) for r in rows], total=total, limit=limit, offset=offset,
+        names = zone_name_map(self.database)
+        records = [expand(r) for r in rows]
+        for record in records:
+            # Forever-only maps are named by QuestieDB's area comments.
+            ui_map = (record.get('attributes') or {}).get('ui_map_id')
+            if record.get('attributes') and not record.get('zone_name') and names.get(ui_map):
+                record['zone_name'] = names[ui_map]
+                record['zone_label_evidence'] = 'QuestieDB areaIdToUiMapId.lua comments'
+        return dict(records=records, total=total, limit=limit, offset=offset,
             truncated=offset + len(rows) < total,
-            dungeon_filter_scope='Dungeon names resolve through imported Forever Guide labels and boss/quest membership. This is incomplete membership, not all dungeon trash, and entrance coordinates never imply interior membership.' if dungeon or (zone and not any(zone.strip().casefold() in v.casefold() for v in ZONE_NAMES.values())) else None,
+            dungeon_filter_scope='Dungeon names resolve through imported Forever Guide labels and boss/quest membership. This is incomplete membership, not all dungeon trash, and entrance coordinates never imply interior membership.' if dungeon or (zone and not any(zone.strip().casefold() in v.casefold() for v in names.values())) else None,
             interpretation='Active source assertions, not confirmed live spawns. Level filters require the entire stored NPC level range to fit. Rank and map IDs retain source codes. Missing metadata is excluded by explicit filters. An empty search is not proof a zone or mob is absent from the game.')
 
     def acquisition(self, item_id=None, query='', method=None, min_level=None, max_level=None,
@@ -196,7 +214,7 @@ class ResearchQueries:
                 r['access_requirement'] = 'Eligibility, access requirements and quantities are unknown'
         return dict(item_id=item_id, records=records, total=total, limit=limit, offset=offset,
             truncated=offset + len(rows) < total, coverage=coverage, complete_loot_table=False,
-            dungeon_filter_scope='Source-backed boss/quest membership; incomplete dungeon coverage. Entrance coordinates are not used to assign mobs to a dungeon.' if dungeon or (zone and not any(zone.strip().casefold() in v.casefold() for v in ZONE_NAMES.values())) else None,
+            dungeon_filter_scope='Source-backed boss/quest membership; incomplete dungeon coverage. Entrance coordinates are not used to assign mobs to a dungeon.' if dungeon or (zone and not any(zone.strip().casefold() in v.casefold() for v in zone_name_map(self.database).values())) else None,
             quality_filter_scope='Quality uses selected item observations, falling back to agreeing active catalog assertions. Missing or conflicting catalog-only quality is excluded. Zero matches does not establish absence; inspect item research for source conflicts.',
             coverage_scope='Omitted counts are unfiltered source coverage for the requested item; cross-item coverage is not summarized.',
             interpretation='Filters apply before pagination. These are acquisition associations, not farm rankings. Unknown quality is not RARE. Check character requirements and inspect source rank before recommending combat. Historical probability, unknown quantity and asking price cannot establish measured gold/hour.')
@@ -291,11 +309,10 @@ class ResearchQueries:
         if snapshot_id is not None: integer(snapshot_id, 'snapshot_id', 1)
         if sort_by not in ('listed_units', 'listing_count', 'listed_buyout_copper', 'min_unit_buyout_copper'):
             raise ValueError('sort_by must be listed_units, listing_count, listed_buyout_copper or min_unit_buyout_copper')
+        from goblin_eye.market_scans import pricing_scan
         with self.database.transaction() as c:
-            scan = c.execute('''SELECT sn.*,m.market_key,s.source_key FROM snapshots sn
-                JOIN markets m ON m.id=sn.market_id JOIN sources s ON s.id=sn.source_id
-                WHERE m.market_key=? AND s.source_key='local-ahledger' AND (? IS NULL OR sn.id=?)
-                ORDER BY sn.captured_at DESC,sn.id DESC LIMIT 1''', (market_key, snapshot_id, snapshot_id)).fetchone()
+            # Without a snapshot_id, summarize the newest scan that is not suspected of being cut off.
+            scan, selection, _ = pricing_scan(c, market_key, snapshot_id)
             if scan is None:
                 return dict(snapshot=None, records=[], total=0, data_available=False, market_key=market_key,
                     interpretation='No local AHledger listing scan matches. Public markets supply price history instead.')
@@ -310,9 +327,10 @@ class ResearchQueries:
                 SELECT g.*,(SELECT name FROM selected_item_names WHERE item_id=g.item_id) item_name,
                 {quality_sql('g.item_id')} quality_json FROM grouped g
                 ORDER BY {sort_by} DESC,g.item_id LIMIT ? OFFSET ?''', (scan['id'], limit, offset)).fetchall()
-        return dict(snapshot=dict(scan), totals=totals, records=[expand(r) for r in rows],
+        return dict(snapshot=dict(scan), scan_selection=selection, totals=totals, records=[expand(r) for r in rows],
             total=totals['item_count'], limit=limit, offset=offset, sort_by=sort_by, data_available=True,
             queried_at=datetime.now(timezone.utc).isoformat(),
             limitations=['Sorted asking supply, not profitable opportunities or sales. Listed buyout value sums whole-stack asks, not unit prices or realizable revenue.',
                 'Bid-only rows have no buyout. Item rarity is sourced separately; unknown remains unknown.',
-                'source_complete_claim is the addon claim; is_complete is independent verification. These need not agree.'])
+                'source_complete_claim is the addon claim; is_complete is independent verification. These need not agree.',
+                'snapshot.coverage compares this scan with neighbouring scans; a suspected_partial scan misses listings.'])

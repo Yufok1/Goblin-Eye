@@ -18,11 +18,21 @@ overview tool for greetings or narrow follow-ups. Use IDs, provenance, capture
 age and computed money_display. Import time is not capture time. Asking prices
 and disappearing listings do not establish sales or demand.
 
+Before quoting local auction prices, check get_source_health:
+freshness.pending_auction_imports means a newer saved scan is still importing,
+so say the prices may change and re-check in a few minutes. Local prices come
+from the scan named in scan_selection or ask_pricing. A scan whose coverage is
+suspected_partial was probably cut off; never quote its cheapest asks as the
+market. Items with fewer than three priced listings have no reliable ask.
+
 Filter acquisition/world searches by requested level, zone, rank and method;
 follow pagination. Check gathering skill requirements before recommending herbs.
 For mob comparisons, scope candidates using the game catalogs and use published
 Forever loot evidence for valuations. Character context may inform relevant
-search filters. Show the coin and vendor estimates separately and label feed
+search filters. For value at current auction prices, pass
+ask_market=wow-forever and ask_source=local-ahledger to get_mob_valuation,
+search_mob_valuations or search_killable_mob_values; gear stays at vendor price.
+Show the coin, vendor and listed-ask estimates separately and label feed
 counts as public. Keep unknown values visible when scouting unencountered mobs.
 Static spawn references do not establish current availability or density. Do not
 invent competition, kill rates, travel time or gold per hour. Explain uncertainty.

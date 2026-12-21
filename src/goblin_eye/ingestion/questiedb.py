@@ -97,6 +97,37 @@ def parse_area_maps(body):
     return result
 
 
+def parse_area_labels(body):
+    """Names from the same table's trailing comments, never executed.
+
+    QuestieDB writes "-- Zone" after a zone's own area and "-- Subzone -> Zone"
+    after its subzones. A UI map is named only when its comments agree.
+    """
+    match = re.search(r'ZoneDB\.private\.areaIdToUiMapId\s*=\s*\[\[return\s*\{(.*?)\}\s*\]\]', body.decode('utf-8-sig'), re.S)
+    if not match: raise ValueError('Unreviewed QuestieDB Forever area mapping')
+    areas, parents, own = {}, {}, {}
+    for line in match.group(1).splitlines():
+        entry = re.fullmatch(r'\s*\[(\d+)\]\s*=\s*(\d+)\s*,?\s*--\s*(.*?)\s*', line)
+        if not entry or not entry.group(3):
+            continue
+        area, ui_map, label = int(entry.group(1)), int(entry.group(2)), entry.group(3)
+        if '->' in label:
+            name, zone = (part.strip() for part in label.split('->', 1))
+            if zone:
+                parents.setdefault(ui_map, set()).add(zone)
+        else:
+            name = label
+            own.setdefault(ui_map, set()).add(label)
+        if name:
+            areas[area] = name
+    maps = {}
+    for ui_map in set(parents) | set(own):
+        named = parents.get(ui_map) or own.get(ui_map, set())
+        if len(named) == 1:
+            maps[ui_map] = next(iter(named))
+    return areas, maps
+
+
 def _field_present(row: dict, index: int) -> bool:
     mask = row.get(b"p", row.get("p", 0))
     return isinstance(mask, int) and bool(mask & (1 << (index - 1)))

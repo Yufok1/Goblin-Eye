@@ -15,14 +15,6 @@ RECIPE_SELECT = """SELECT r.*, d.source_version, d.game_build, d.content_phase,
     JOIN sources s ON s.id=d.source_id"""
 
 
-def local_ahledger_snapshot(connection, market_key, snapshot_id=None):
-    return connection.execute("""SELECT sn.*,m.market_key,m.name market_name,m.region,m.ruleset,m.faction,
-        m.is_verified,s.source_key FROM snapshots sn JOIN markets m ON m.id=sn.market_id
-        JOIN sources s ON s.id=sn.source_id WHERE m.market_key=? AND s.source_key='local-ahledger'
-        AND (? IS NULL OR sn.id=?) ORDER BY sn.captured_at DESC,sn.id DESC LIMIT 1""",
-        (market_key, snapshot_id, snapshot_id)).fetchone()
-
-
 def local_listing_totals(connection, snapshot_id, item_id):
     return dict(connection.execute("""SELECT COUNT(*) listing_count,COALESCE(SUM(quantity),0) listed_units,
         COALESCE(SUM(CASE WHEN buyout_copper>0 THEN quantity ELSE 0 END),0) buyout_units,
@@ -301,13 +293,16 @@ class ItemGraph:
         if snapshot_id is not None: integer(snapshot_id,"snapshot_id",1)
         if item_id <= 0 or not market_key or not 1 <= limit <= 500 or offset < 0:
             raise ValueError("Positive item ID, explicit market key, limit 1–500 and nonnegative offset required")
+        from goblin_eye.market_scans import MIN_ASK_LISTINGS, pricing_scan
         with self.database.transaction() as connection:
-            snapshot = local_ahledger_snapshot(connection, market_key, snapshot_id)
+            # Without a snapshot_id, use the newest scan that is not suspected of being cut off.
+            snapshot, selection, _ = pricing_scan(connection, market_key, snapshot_id)
             if snapshot is None:
                 return {"item_id":item_id,"market_key":market_key,"snapshot":None,"data_available":False,
                         "listings":[],"total":0,"limit":limit,"offset":offset}
             params = (snapshot["id"],item_id)
             totals = local_listing_totals(connection, *params)
+            totals["buyout_listings"] = totals["listing_count"] - totals["bid_only_listings"]
             rows = connection.execute("""SELECT ordinal,item_id,quantity,buyout_copper,bid_copper,time_left_code,
                 CASE WHEN buyout_copper>0 THEN 1.0*buyout_copper/quantity END unit_buyout_copper
                 FROM auction_rows WHERE snapshot_id=? AND item_id=?
@@ -315,10 +310,16 @@ class ItemGraph:
             stacks = [dict(row) for row in connection.execute("""SELECT quantity stack_size,COUNT(*) listing_count,
                 SUM(quantity) listed_units,MIN(CASE WHEN buyout_copper>0 THEN buyout_copper END) min_stack_buyout_copper
                 FROM auction_rows WHERE snapshot_id=? AND item_id=? GROUP BY quantity ORDER BY quantity""",params)]
-        return {"item_id":item_id,"market_key":market_key,"data_available":True,"snapshot":dict(snapshot),
+        result = {"item_id":item_id,"market_key":market_key,"data_available":True,"snapshot":dict(snapshot),
+                "scan_selection":selection,
                 "total":totals["listing_count"],"totals":totals,"limit":limit,"offset":offset,
                 "listings":[dict(row) for row in rows],"stack_distribution":stacks,
                 "limitations":["Snapshot of listed supply, not sales or liquidity.",
                     "Zero buyout means bid-only; it is not a free item.",
-                    "Source completeness claim is retained but not independently verified.",
+                    "The addon's completeness claim is not verified. snapshot.coverage compares this scan's size with "
+                    "neighbouring scans; without snapshot_id the newest scan that is not suspected_partial is used.",
                     "Gear variants and persistent auction identifiers are absent; compare base item IDs cautiously."]}
+        if 0 < totals["buyout_listings"] < MIN_ASK_LISTINGS:
+            result["price_note"] = (f"Only {totals['buyout_listings']} priced listing(s) in this scan. The cheapest ask "
+                                    "does not establish a market price; compare older scans with get_scan_history.")
+        return result

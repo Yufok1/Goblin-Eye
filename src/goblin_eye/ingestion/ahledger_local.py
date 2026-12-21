@@ -102,6 +102,8 @@ class LocalAHLedgerAdapter:
         notes="Reviewed saved scan schema v2, including AHledger 0.15.1's server, realm provenance and realm-less ruleset fields. No uploads, inventory or settings import. Completeness is unverified.")
 
     def import_file(self, database: Database, path: Path) -> ImportResult:
+        # Taken before reading: a save that lands mid-import stays visibly pending.
+        modified = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc).isoformat()
         scans = parse_scan_file(path)
         now = datetime.now(timezone.utc).isoformat()
         count, imported, skipped = 0, 0, 0
@@ -164,7 +166,15 @@ class LocalAHLedgerAdapter:
                             AND NOT EXISTS (SELECT 1 FROM snapshots WHERE raw_reference=?)""",
                             (source_id,old['raw_reference'],old['raw_reference']))
                 connection.execute("""INSERT INTO imports(adapter_key,source_id,started_at,completed_at,status,file_name,record_count)
-                    VALUES (?,?,?,?,'complete',?,?)""",(self.capability.key,source_id,now,now,str(path),count))
+                    VALUES (?,?,?,?,'complete',?,?)""",(self.capability.key,source_id,now,
+                    datetime.now(timezone.utc).isoformat(),str(path),count))
+            # Source health compares this file time with the file on disk to report a pending import.
+            connection.execute("""INSERT INTO watched_files(path,adapter_key,last_modified_at,last_hash,
+                last_import_at,last_status,last_error) VALUES (?,?,?,NULL,?,'complete',NULL)
+                ON CONFLICT(path) DO UPDATE SET adapter_key=excluded.adapter_key,
+                last_modified_at=excluded.last_modified_at,last_hash=NULL,
+                last_import_at=excluded.last_import_at,last_status='complete',last_error=NULL""",
+                (str(path),self.capability.key,modified,datetime.now(timezone.utc).isoformat()))
             identity_warning = ''
             if unidentified:
                 examples = '; '.join(f'{captured}: missing {", ".join(fields)}'
@@ -238,6 +248,10 @@ class LocalAHLedgerWatcher:
                         connection.execute("""INSERT INTO sources(source_key,name,source_type,trust_rank,last_error)
                             VALUES (?,'Local AHledger scans','local_addon',1,?)
                             ON CONFLICT(source_key) DO UPDATE SET last_error=excluded.last_error""", (SOURCE_KEY,str(exc)))
+                        connection.execute("""INSERT INTO watched_files(path,adapter_key,last_status,last_error)
+                            VALUES (?,?,'error',?) ON CONFLICT(path) DO UPDATE SET
+                            last_status='error',last_error=excluded.last_error""",
+                            (key,LocalAHLedgerAdapter.capability.key,str(exc)))
                     self._reported_errors[key] = failure
                 except Exception:
                     logging.exception("Could not record source error")

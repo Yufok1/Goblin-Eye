@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Local AHledger scans are compared with their neighbours. A scan with under half
+  their median row count is `suspected_partial` (a cut-off scan, even when the
+  addon claims it is full). Market depth, scan summaries and listed-ask valuations
+  default to the newest scan that is not, and say which scan they used
+  (`scan_selection`, `ask_pricing`); reference prices and scan comparisons exclude
+  or flag partial scans.
+- A listed ask needs three priced listings. Thinner items use the median cheapest
+  ask of older full-size scans, or fall back to vendor price as `thin_supply`.
+- `forever_per_kill` valuations, `search_mob_valuations` and
+  `search_killable_mob_values` accept `ask_market` and `ask_source`, ranking drops
+  by listed asks (`top_drops` with `price_basis`). Gear stays vendor-priced.
+- Source health lists saved auction files newer than their last completed import
+  (`pending_auction_imports`). AHledger imports record their file time, and the
+  import's completion time is now real.
+- Forever zones (Riverglades, Mount Hyjal, Zephras Isle) are named from QuestieDB's
+  area comments: zone searches accept them, and mob locations carry zone and
+  subzone names.
 - Item research, recipe evidence, mob valuation coverage and killable-mob searches
   no longer re-rank every item name or read superseded datasets; typical calls drop
   from 10–35 s to under 3 s with identical results. Repeat stat and effect searches

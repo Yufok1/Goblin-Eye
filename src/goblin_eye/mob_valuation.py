@@ -7,7 +7,7 @@ from goblin_eye import classic_valuation as classic
 from goblin_eye import forever_valuation as forever
 from goblin_eye.farm_evidence import coin_check, player_faction as resolve_faction, world_evidence
 from goblin_eye.ingestion.loot_catalogs import DROP_TABLES, EVERLOOK
-from goblin_eye.item_graph import local_ahledger_snapshot, local_listing_totals
+from goblin_eye.market_scans import AskBook
 from goblin_eye.research_queries import WORLD_JOIN, world_filters, world_level_sql
 from goblin_eye.validation import integer, rate, text
 
@@ -52,45 +52,125 @@ def _base_item_ask(connection, item_id, market_key, source_key):
     return dict(point) if point else None
 
 
-def _saved_listing_ask(connection, item_id, snapshot):
-    if snapshot is None:
-        return None
-    totals = local_listing_totals(connection, snapshot["id"], item_id)
-    unit = totals["min_unit_buyout_copper"]
-    if unit is None:
-        return None
-    return dict(unit_value_copper=unit, item_key=str(item_id), snapshot_id=snapshot["id"],
-                observed_at=snapshot["captured_at"], observed_date=snapshot["captured_at"][:10],
-                retrieved_at=snapshot["imported_at"], granularity="scan",
-                game_build=snapshot["game_build"], economic_period=snapshot["economic_period"],
-                market_key=snapshot["market_key"], source_key=snapshot["source_key"],
-                source_complete_claim=snapshot["source_complete_claim"], is_complete=snapshot["is_complete"],
-                available_quantity=totals["buyout_units"], listing_count=totals["listing_count"],
-                bid_only_listings=totals["bid_only_listings"])
+def _vendor_meta(connection, item_ids, catalog_build):
+    """vendor_price() for many items: the same source priority, one query per 500 items."""
+    meta = {}
+    ids = sorted({int(item) for item in item_ids})
+    for start in range(0, len(ids), 500):
+        chunk = ids[start:start + 500]
+        marks = ",".join("?" * len(chunk))
+        for row in connection.execute(f"""SELECT item_id,vendor_sell_copper,category,binds,max_stack FROM (
+                SELECT p.item_id,p.vendor_sell_copper,p.category,p.binds,p.max_stack,
+                row_number() OVER (PARTITION BY p.item_id
+                    ORDER BY d.active DESC,s.trust_rank,d.retrieved_at DESC,d.id DESC) priority
+                FROM item_vendor_prices p JOIN research_datasets d ON d.id=p.dataset_id
+                JOIN sources s ON s.id=d.source_id WHERE p.item_id IN ({marks})
+                AND ((? IS NULL AND d.active=1) OR d.game_build=?)) WHERE priority=1""",
+                (*chunk, catalog_build, catalog_build)):
+            meta[row["item_id"]] = dict(row)
+    return meta
 
 
-def _price(connection, item_id, catalog_build, market_key, source_key, listing_snapshot):
+def check_ask(ask_market, ask_source):
+    if ask_market is not None:
+        text(ask_market, "ask_market", 200)
+    if (ask_market is None) != (ask_source is None):
+        raise ValueError("Specify both ask_market and ask_source to include asking prices")
+    if ask_source not in (None, "ahledger", "local-ahledger", "local-auctionator"):
+        raise ValueError("Unknown asking price source")
+    if ask_source == "ahledger" and not ask_market.startswith("forever."):
+        raise ValueError("Public AHledger requires an explicit forever.* market key")
+    if ask_source in ("local-ahledger", "local-auctionator") and ask_market != "wow-forever":
+        raise ValueError("Local asking prices use the selected wow-forever market")
+
+
+class AskPricer:
+    """Gross listed asks for tradeable stackable drops.
+
+    Gear keeps its vendor price: listings carry base item IDs only, not the
+    random-suffix variant a mob dropped. Local AHledger asks come from the
+    newest full-size scan and need enough priced listings (see market_scans).
+    """
+
+    def __init__(self, connection, market_key, source_key, catalog_build):
+        self.connection, self.market_key, self.source_key = connection, market_key, source_key
+        self.catalog_build = catalog_build
+        self.book = AskBook(connection, market_key) if source_key == "local-ahledger" else None
+        self._meta, self._asks = {}, {}
+
+    def _ineligible(self, item_id):
+        meta = self._meta.get(item_id)
+        if not meta or meta["binds"] not in ("none", "equip", "use"):
+            return "tradability_not_established_or_item_bound"
+        if meta["category"] not in _BASE_STACK_CATEGORIES or (meta["max_stack"] or 0) < 2:
+            return "exact_loot_variant_unavailable"
+        return None
+
+    def prepare(self, item_ids):
+        ids = {int(item) for item in item_ids if item is not None} - set(self._asks)
+        if not ids:
+            return
+        self._meta.update(_vendor_meta(self.connection, ids, self.catalog_build))
+        eligible = [item for item in ids if self._ineligible(item) is None]
+        if self.book is not None:
+            self.book.prepare(eligible)
+        for item in ids:
+            reason = self._ineligible(item)
+            if reason:
+                self._asks[item] = dict(ask_copper=None, ask_status=reason, ask_evidence=None)
+                continue
+            if self.book is not None:
+                quote = self.book.quote(item)
+            else:
+                quote = _base_item_ask(self.connection, item, self.market_key, self.source_key)
+            if quote is None:
+                self._asks[item] = dict(ask_copper=None, ask_status="no_matching_dated_quote", ask_evidence=None)
+            elif quote["unit_value_copper"] is None:
+                status = "thin_supply" if quote["ask_status"] == "thin_supply" else "no_matching_dated_quote"
+                self._asks[item] = dict(ask_copper=None, ask_status=status, ask_evidence=quote)
+            else:
+                self._asks[item] = dict(ask_copper=quote["unit_value_copper"], ask_status="quoted", ask_evidence=quote)
+
+    def ask(self, item_id):
+        self.prepare([item_id])
+        return self._asks[int(item_id)]
+
+    def unit(self, item_id, vendor_unit):
+        """(unit value, basis) for one drop: the ask when it beats the vendor price."""
+        ask = self.ask(item_id)
+        if ask["ask_copper"] is not None and (vendor_unit is None or ask["ask_copper"] > vendor_unit):
+            return ask["ask_copper"], ask["ask_evidence"].get("ask_basis") or "listed_ask", ask
+        return vendor_unit, "vendor" if vendor_unit is not None else None, ask
+
+    def summary(self):
+        result = dict(ask_market=self.market_key, ask_source=self.source_key,
+                      priced_items="Tradeable stackable consumables, reagents and trade goods. Gear and other "
+                                   "non-stacking drops keep vendor prices: listings do not identify the dropped variant.",
+                      value_rule="A drop uses its ask only when the ask is higher than its vendor price. "
+                                 "Asks are gross: no auction cut, deposit or sale is assumed.")
+        if self.book is not None:
+            result.update(self.book.summary())
+        return result
+
+
+def _price(connection, item_id, catalog_build, pricer=None):
     vendor = vendor_price(connection, item_id, catalog_build)
     price = vendor["vendor_sell_copper"] if vendor else None
     fallback = dict(unit_value_copper=price,
                     disposition="vendor" if price else "no_vendor_value" if price == 0 else "unknown",
                     price_evidence=vendor)
-    if market_key is None:
+    if pricer is None:
         return fallback
-    if not vendor or vendor["binds"] not in ("none", "equip", "use"):
-        return {**fallback, "ask_status": "tradability_not_established_or_item_bound"}
-    if vendor["category"] not in _BASE_STACK_CATEGORIES or (vendor["max_stack"] or 0) < 2:
-        return {**fallback, "ask_status": "exact_loot_variant_unavailable"}
-    if source_key == "local-ahledger":
-        quote = _saved_listing_ask(connection, item_id, listing_snapshot)
-    else:
-        quote = _base_item_ask(connection, item_id, market_key, source_key)
-    if quote is None:
-        return {**fallback, "ask_status": "no_matching_dated_quote"}
-    if price is None or quote["unit_value_copper"] > price:
-        return dict(unit_value_copper=quote["unit_value_copper"], disposition="gross_auction_ask",
-                    price_evidence=quote, ask_status="quoted")
-    return {**fallback, "ask_status": "vendor_at_least_as_high", "ask_evidence": quote}
+    ask = pricer.ask(item_id)
+    if ask["ask_copper"] is None:
+        result = {**fallback, "ask_status": ask["ask_status"]}
+        if ask["ask_evidence"] is not None:
+            result["ask_evidence"] = ask["ask_evidence"]
+        return result
+    if price is None or ask["ask_copper"] > price:
+        return dict(unit_value_copper=ask["ask_copper"], disposition="gross_auction_ask",
+                    price_evidence=ask["ask_evidence"], ask_status="quoted")
+    return {**fallback, "ask_status": "vendor_at_least_as_high", "ask_evidence": ask["ask_evidence"]}
 
 
 def _sample(row):
@@ -130,16 +210,7 @@ class MobValuation:
                 text(value, key, 64)
         if skinning_per_kill is not None:
             rate(skinning_per_kill, "skinning_per_kill")
-        if ask_market is not None:
-            text(ask_market, "ask_market", 200)
-        if (ask_market is None) != (ask_source is None):
-            raise ValueError("Specify both ask_market and ask_source to include asking prices")
-        if ask_source not in (None, "ahledger", "local-ahledger", "local-auctionator"):
-            raise ValueError("Unknown asking price source")
-        if ask_source == "ahledger" and not ask_market.startswith("forever."):
-            raise ValueError("Public AHledger requires an explicit forever.* market key")
-        if ask_source in ("local-ahledger", "local-auctionator") and ask_market != "wow-forever":
-            raise ValueError("Local asking prices use the selected wow-forever market")
+        check_ask(ask_market, ask_source)
         with self.database.transaction() as c:
             unit_basis = unit_basis or forever.BASIS
             if unit_basis not in (forever.BASIS, forever.PER_KILL, "community", classic.BASIS):
@@ -147,8 +218,8 @@ class MobValuation:
             stock = group_size == 1 and not any((loot_build, difficulty, ask_market, skinning_per_kill))
             if unit_basis == classic.BASIS and not stock:
                 raise ValueError("Classic baseline uses solo, stock-difficulty corpse loot and vendor prices")
-            if unit_basis in (forever.BASIS,forever.PER_KILL) and (group_size!=1 or difficulty or ask_market or skinning_per_kill):
-                raise ValueError("Forever table valuation supports solo corpse coin and vendor proceeds only")
+            if unit_basis in (forever.BASIS,forever.PER_KILL) and (group_size!=1 or difficulty or skinning_per_kill):
+                raise ValueError("Forever valuation supports solo corpse coin, with vendor prices or listed asks")
             if unit_basis in (forever.BASIS,forever.PER_KILL) and catalog_build and loot_build and catalog_build!=loot_build:
                 raise ValueError("Forever loot and catalog prices must use the same build")
             dataset = classic.revision(c)
@@ -161,11 +232,14 @@ class MobValuation:
                 if unit_basis in (forever.BASIS,forever.PER_KILL):
                     build = forever.world_build(c,loot_build or catalog_build)
                     template = forever.templates(c,build,npc_id).get(npc_id)
-                    table = forever.detail(c,npc_id,build,template,limit,offset)
+                    pricer = AskPricer(c,ask_market,ask_source,build) if ask_market else None
+                    table = forever.detail(c,npc_id,build,template,limit,offset,asks=pricer)
                     if template:
                         table.update(name=template["name"],indexed=True)
+                    if pricer is not None:
+                        context["ask_pricing"] = pricer.summary()
                     if unit_basis==forever.PER_KILL and table["known_subtotal_copper"] is None:
-                        sample = self._value(c,npc_id,1,build,loot_build,None,None,None,None,limit,offset,
+                        sample = self._value(c,npc_id,1,build,loot_build,None,ask_market,ask_source,None,limit,offset,
                                              sample_source=DROP_TABLES)
                         if sample["unit_basis"]=="provider_modeled_per_kill" and sample["known_subtotal_copper"] is not None:
                             return {**sample,**context,"loot_scope":forever.PER_KILL,"valuation_source":"published_forever_sample",
@@ -260,8 +334,11 @@ class MobValuation:
                 (SELECT name FROM selected_item_names n WHERE n.item_id=o.item_id) name
                 FROM mob_loot_items o JOIN mob_loot_samples l ON l.id=o.sample_id
                 WHERE o.sample_id IN (""" + slots + ") ORDER BY l.method,o.item_id", tuple(scales)).fetchall()
-        listing_snapshot = local_ahledger_snapshot(c, ask_market) if outcomes and ask_source == "local-ahledger" else None
-        prices = {item_id: _price(c, item_id, catalog_build, ask_market, ask_source, listing_snapshot)
+        pricer = AskPricer(c, ask_market, ask_source, catalog_build) if ask_market and outcomes else None
+        if pricer is not None:
+            pricer.prepare(row["item_id"] for row in outcomes)
+            result["ask_pricing"] = pricer.summary()
+        prices = {item_id: _price(c, item_id, catalog_build, pricer)
                   for item_id in {row["item_id"] for row in outcomes}}
         subtotal = coin
         rows = []
@@ -298,15 +375,17 @@ class MobValuation:
                 "Where the sample lacks an observable empty-corpse rate, the subtotal is per opened corpse.",
                 "The shared corpus has mixed builds and no difficulty split. Quest-item, pickpocket and container-content values are unavailable.",
                 "Skinning requires an explicit eligible skins-per-kill input. Skill and perks must be checked independently.",
-                "Auction asks use dated base stack-item quotes for one market and source. They are gross quotes with no sale or fee assumptions.",
+                "Auction asks use dated base stack-item quotes for one market and source. They are gross quotes with no sale or fee assumptions. "
+                "Local scan asks come from the newest full-size scan and need enough priced listings; see ask_pricing.",
             ])
         return result
 
     def ranked(self, min_level=None, max_level=None, zone=None, rank=None, creature_type=None,
                group_size=1, min_value_copper=0, limit=20, offset=0,
                unit_basis=None, include_unvalued=None, loot_build=None, farm_scope="auto", player_faction=None,
-               min_spawn_points=0, min_cluster_points=0, cluster_radius=None):
+               min_spawn_points=0, min_cluster_points=0, cluster_radius=None, ask_market=None, ask_source=None):
         """Join the indexed world to a comparable basis in the published loot datasets."""
+        check_ask(ask_market, ask_source)
         integer(group_size, "group_size", 1, 5)
         integer(min_value_copper, "min_value_copper")
         integer(min_spawn_points, "min_spawn_points")
@@ -336,6 +415,8 @@ class MobValuation:
             raise ValueError("min_level must not exceed max_level")
         clauses, args = world_filters(entity_type="npc", zone=zone, rank=rank, database=self.database)
         unit_basis = unit_basis or forever.BASIS
+        if unit_basis == classic.BASIS and ask_market is not None:
+            raise ValueError("The Classic baseline ranking uses vendor prices only; asks apply to Forever and sample rankings")
         facts = {forever.BASIS:"forever_world_facts",forever.PER_KILL:"forever_world_facts",
                  classic.BASIS:"table_world_facts"}.get(unit_basis,"world_entity_facts")
         if creature_type is not None:
@@ -403,8 +484,11 @@ class MobValuation:
                 if group_size!=1:
                     raise ValueError("Forever table ranking supports solo corpse values only")
                 table_build = forever.world_build(c,loot_build)
+                pricer = AskPricer(c,ask_market,ask_source,table_build) if ask_market else None
                 result = forever.ranking(c,roster_sql,scope_args,table_build,
-                                         min_value_copper,include_unvalued,limit,offset)
+                                         min_value_copper,include_unvalued,limit,offset,asks=pricer)
+                if pricer is not None:
+                    farm["ask_pricing"] = pricer.summary()
                 for hit in result["records"]:
                     hit["farm_evidence"] = world.get(hit["npc_id"])
                 if not result.get("total") and not forever.templates(c,table_build):
@@ -442,13 +526,16 @@ class MobValuation:
             LEFT JOIN mob_loot_items o ON o.sample_id=l.id AND l.sampled_corpses>0
             ORDER BY r.npc_id,o.item_id""",
                 (*scope_args, group_size, DROP_TABLES if combined else None, DROP_TABLES, loot_build, loot_build)).fetchall()
+            pricer = AskPricer(c,ask_market,ask_source,build) if ask_market else None
+            if pricer is not None:
+                farm["ask_pricing"] = pricer.summary()
             if combined:
                 farm["farm_scope"] = "combat_evidence" if farm_scope=="auto" else farm_scope
                 candidates, scope_counts = self._combined_candidates(c,rows,world,rules,build,
-                    min_value_copper,include_unvalued,farm_scope,loot_build)
+                    min_value_copper,include_unvalued,farm_scope,loot_build,pricer)
             else:
                 candidates, scope_counts = self._ranked_candidates(
-                    c, rows, min_value_copper, unit_basis, include_unvalued and min_value_copper == 0)
+                    c, rows, min_value_copper, unit_basis, include_unvalued and min_value_copper == 0, pricer=pricer)
             candidates.sort(key=lambda hit: (hit["known_subtotal_copper"] is None,
                                              -(hit["known_subtotal_copper"] or 0), hit["npc_id"]))
             page = candidates[offset:offset+limit]
@@ -460,7 +547,7 @@ class MobValuation:
                 hit["name"] = name["name"] if name else rules.get(hit["npc_id"],{}).get("name")
                 if hit["known_subtotal_copper"] is not None:
                     hit["known_subtotal_copper"] = float(hit["known_subtotal_copper"])
-                for drop in hit["top_vendor_drops"]:
+                for drop in hit.get("top_drops", hit.get("top_vendor_drops", [])):
                     item = c.execute("SELECT name FROM selected_item_names WHERE item_id=?", (drop["item_id"],)).fetchone()
                     drop["name"] = item["name"] if item else None
         total = len(candidates)
@@ -470,17 +557,21 @@ class MobValuation:
                     include_unvalued=include_unvalued, loot_build=loot_build,
                     min_level=min_level, max_level=max_level, zone=zone, rank=rank, creature_type=creature_type,
                     min_value_copper=min_value_copper, coverage=scope_counts,
-                    interpretation=("Solo Forever coin plus known vendor proceeds. A sourced table subtotal takes priority; "
+                    interpretation=("Solo Forever coin plus known " + ("vendor or listed-ask" if pricer else "vendor") +
+                    " proceeds. A sourced table subtotal takes priority; "
                     "otherwise the published sample must support a per-kill denominator. Mixed-build samples may differ "
                     "from current rules. Static hostility identifies candidates only. Catalog scope also lists unconfirmed NPCs."
-                    if combined else "Ranks the known coin and vendor subtotal on the selected basis across "
+                    if combined else "Ranks the known coin and " + ("vendor or listed-ask" if pricer else "vendor") +
+                    " subtotal on the selected basis across "
                     "the indexed bestiary. Level bounds use the widest active NPC level range. "
                     "Only published Forever loot feeds provide valuation inputs. Unknown values may be included "
                     "after estimated values when no positive minimum is applied. Reported kills and corpse "
-                    "counts describe the published feed. Loot samples can span builds. Auction asks and "
-                    "extra gathering are outside this ranking. Use get_mob_valuation for item contributions."))
+                    "counts describe the published feed. Loot samples can span builds. " +
+                    ("Asks follow ask_pricing; gear keeps vendor prices. " if pricer else
+                     "Pass ask_market and ask_source to rank by listed asks. ") +
+                    "Extra gathering is outside this ranking. Use get_mob_valuation for item contributions."))
 
-    def _combined_candidates(self,c,rows,world,rules,build,minimum,include_unvalued,farm_scope,loot_build):
+    def _combined_candidates(self,c,rows,world,rules,build,minimum,include_unvalued,farm_scope,loot_build,pricer=None):
         reported = {r[0] for r in c.execute("""SELECT DISTINCT l.npc_id FROM mob_loot_samples l
             JOIN research_datasets d ON d.id=l.dataset_id JOIN sources s ON s.id=d.source_id
             WHERE d.active=1 AND s.source_key=? AND s.source_type='community'
@@ -491,7 +582,7 @@ class MobValuation:
         linked = {r[0] for r in c.execute("""SELECT DISTINCT a.entity_id FROM research_datasets d
             CROSS JOIN acquisition_facts a ON a.dataset_id=d.id WHERE d.active=1 AND a.entity_type='npc'
             AND a.method='forever_drop' AND a.evidence_basis='forever_community'""")}
-        candidates, _ = self._ranked_candidates(c,rows,0,"provider_modeled_per_kill",True,build)
+        candidates, _ = self._ranked_candidates(c,rows,0,"provider_modeled_per_kill",True,build,pricer)
         coverage = dict(indexed_in_scope=len(candidates),reported_kill_or_corpse=0,table_rule=0,
                         catalog_combat_candidate=0,killability_unconfirmed=0,table_priced=0,sample_priced=0,
                         unpriced=0,opened_corpse_only=0,below_minimum=0)
@@ -511,13 +602,15 @@ class MobValuation:
             if evidence=="killability_unconfirmed" and farm_scope!="catalog":
                 continue
             hit["killability_evidence"] = evidence
-            table = forever.detail(c,npc,build,rules[npc],3,0) if npc in rules else None
+            table = forever.detail(c,npc,build,rules[npc],3,0,asks=pricer) if npc in rules else None
             if table and table["known_subtotal_copper"] is not None:
                 hit = dict(npc_id=npc,min_level=hit["min_level"],max_level=hit["max_level"],
                            killability_evidence=evidence,valuation_source=forever.BASIS,
-                           top_vendor_drops=table.pop("records"),**{k:table[k] for k in
-                           ("expected_coin_copper","expected_vendor_copper","known_subtotal_copper",
-                            "valuation_status","game_build","source","missing")})
+                           **{("top_drops" if pricer else "top_vendor_drops"):table.pop("records")},
+                           **{k:table[k] for k in
+                           ("expected_coin_copper","expected_vendor_copper","expected_ask_copper","known_subtotal_copper",
+                            "ask_priced_outcome_count","thin_supply_outcome_count",
+                            "valuation_status","game_build","source","missing") if k in table})
                 coverage["table_priced"] += 1
             elif hit["known_subtotal_copper"] is not None:
                 hit.update(valuation_source="published_forever_sample",price_build=build,
@@ -534,15 +627,23 @@ class MobValuation:
                 coverage["below_minimum"] += 1
             else:
                 selected.append(hit)
+        if pricer is not None:
+            coverage.update(ask_priced_drops=sum(h.get("ask_priced_outcome_count") or 0 for h in selected),
+                            thin_supply_drops_at_vendor=sum(h.get("thin_supply_outcome_count") or 0 for h in selected))
         return selected,coverage
 
     @staticmethod
-    def _ranked_candidates(c, rows, min_value_copper, unit_basis, include_unvalued, price_build=None):
+    def _ranked_candidates(c, rows, min_value_copper, unit_basis, include_unvalued, price_build=None, pricer=None):
         prices = {r["item_id"]:r for r in c.execute("WITH "+classic.PRICES+" SELECT * FROM prices",
                                                     {"build":price_build})}
+        if pricer is not None:
+            pricer.prepare(row["item_id"] for row in rows if row["item_id"] is not None)
+        drops_key = "top_drops" if pricer is not None else "top_vendor_drops"
         ranked = []
         counts = dict(indexed_scope=0, missing_corpse_sample=0, opened_corpse_only=0,
                       unknown_value=0, above_or_equal_minimum=0, below_minimum=0, unvalued_included=0)
+        if pricer is not None:
+            counts.update(ask_priced_drops=0, thin_supply_drops_at_vendor=0)
         for npc_id, group in groupby(rows, key=lambda row: row["npc_id"]):
             counts["indexed_scope"] += 1
             outcomes = list(group)
@@ -557,7 +658,7 @@ class MobValuation:
                 reason = "The published record has an estimate per opened corpse only."
             if reason:
                 if include_unvalued:
-                    ranked.append(MobValuation._unvalued(sample, basis, reason))
+                    ranked.append(MobValuation._unvalued(sample, basis, reason, drops_key))
                     counts["unvalued_included"] += 1
                 continue
             if unit_basis == "per_opened_corpse":
@@ -565,27 +666,34 @@ class MobValuation:
             coin = sample["reported_coin_copper"] * scale if sample["coin_drops"] else None
             drops = []
             unpriced = 0
+            thin = 0
             for outcome in outcomes:
                 item_id = outcome["item_id"]
                 if item_id is None:
                     continue
                 price = prices.get(item_id)
-                unit = price["vendor_sell_copper"] if price else None
+                vendor_unit = price["vendor_sell_copper"] if price else None
+                unit, price_basis = vendor_unit, "vendor"
+                if pricer is not None:
+                    unit, price_basis, ask = pricer.unit(item_id, vendor_unit)
+                    if price_basis == "vendor" and ask["ask_status"] == "thin_supply":
+                        thin += 1
                 if unit is None:
                     unpriced += 1
                     continue
                 units = outcome["quantity"] * scale
-                drops.append((units * unit, item_id, units, unit))
+                drops.append((units * unit, item_id, units, unit, price_basis, vendor_unit))
             if not drops and coin is None:
                 counts["unknown_value"] += 1
                 if include_unvalued:
                     ranked.append(MobValuation._unvalued(
-                        sample, basis, "Published loot has no usable coin or vendor-price evidence.",
+                        sample, basis, "Published loot has no usable coin or vendor-price evidence.", drops_key,
                     ))
                     counts["unvalued_included"] += 1
                 continue
-            vendor = sum((drop[0] for drop in drops), Fraction(0))
-            subtotal = (coin or Fraction(0)) + vendor
+            vendor = sum((drop[0] for drop in drops if drop[4] == "vendor"), Fraction(0))
+            asked = sum((drop[0] for drop in drops if drop[4] != "vendor"), Fraction(0))
+            subtotal = (coin or Fraction(0)) + vendor + asked
             if subtotal < min_value_copper:
                 counts["below_minimum"] += 1
                 continue
@@ -598,29 +706,43 @@ class MobValuation:
                 missing.append(f"{unpriced} sampled item outcomes lack a vendor price.")
             if not drops and not unpriced:
                 missing.append("No item quantities were reported for this sample.")
-            ranked.append(dict(npc_id=npc_id, min_level=sample["min_level"], max_level=sample["max_level"],
-                               known_subtotal_copper=subtotal,
-                               valuation_status="estimated",
-                               expected_coin_copper=float(coin) if coin is not None else None,
-                               expected_vendor_copper=float(vendor) if drops else None,
-                               unpriced_outcome_count=unpriced, priced_outcome_count=len(drops),
-                               missing_evidence=missing, reported_coin_events=sample["coin_drops"],
-                               reported_kills=sample["reported_kills"], reported_lootable=sample["reported_lootable"],
-                               sampled_corpses=sample["sampled_corpses"],
-                               source_key=sample["source_key"], source_version=sample["source_version"],
-                               game_build=sample["game_build"],
-                               top_vendor_drops=[dict(item_id=item_id, expected_units=float(units),
-                                                      vendor_sell_copper=unit, contribution_copper=float(amount))
-                                                 for amount, item_id, units, unit in drops[:3] if amount > 0]))
+            if thin:
+                missing.append(f"{thin} listed drop(s) had too few priced listings to use their ask; vendor price used.")
+            hit = dict(npc_id=npc_id, min_level=sample["min_level"], max_level=sample["max_level"],
+                       known_subtotal_copper=subtotal,
+                       valuation_status="estimated",
+                       expected_coin_copper=float(coin) if coin is not None else None,
+                       expected_vendor_copper=float(vendor) if drops else None,
+                       unpriced_outcome_count=unpriced, priced_outcome_count=len(drops),
+                       missing_evidence=missing, reported_coin_events=sample["coin_drops"],
+                       reported_kills=sample["reported_kills"], reported_lootable=sample["reported_lootable"],
+                       sampled_corpses=sample["sampled_corpses"],
+                       source_key=sample["source_key"], source_version=sample["source_version"],
+                       game_build=sample["game_build"])
+            if pricer is None:
+                hit["top_vendor_drops"] = [dict(item_id=item_id, expected_units=float(units),
+                                                vendor_sell_copper=unit, contribution_copper=float(amount))
+                                           for amount, item_id, units, unit, _, _ in drops[:3] if amount > 0]
+            else:
+                asked_count = sum(drop[4] != "vendor" for drop in drops)
+                counts["ask_priced_drops"] += asked_count
+                counts["thin_supply_drops_at_vendor"] += thin
+                hit.update(expected_ask_copper=float(asked) if asked_count else None,
+                           ask_priced_outcome_count=asked_count, thin_supply_outcome_count=thin,
+                           top_drops=[dict(item_id=item_id, expected_units=float(units), unit_value_copper=unit,
+                                           price_basis=price_basis, vendor_sell_copper=vendor_unit,
+                                           contribution_copper=float(amount))
+                                      for amount, item_id, units, unit, price_basis, vendor_unit in drops[:3] if amount > 0])
+            ranked.append(hit)
         return ranked, counts
 
     @staticmethod
-    def _unvalued(sample, available_basis, reason):
-        return dict(npc_id=sample["npc_id"], min_level=sample["min_level"], max_level=sample["max_level"],
-                    known_subtotal_copper=None, expected_coin_copper=None, expected_vendor_copper=None,
-                    valuation_status="unavailable", available_unit_basis=available_basis,
-                    source_key=sample["source_key"], game_build=sample["game_build"],
-                    sampled_corpses=sample["sampled_corpses"], missing_evidence=[reason], top_vendor_drops=[])
+    def _unvalued(sample, available_basis, reason, drops_key="top_vendor_drops"):
+        return {**dict(npc_id=sample["npc_id"], min_level=sample["min_level"], max_level=sample["max_level"],
+                       known_subtotal_copper=None, expected_coin_copper=None, expected_vendor_copper=None,
+                       valuation_status="unavailable", available_unit_basis=available_basis,
+                       source_key=sample["source_key"], game_build=sample["game_build"],
+                       sampled_corpses=sample["sampled_corpses"], missing_evidence=[reason]), drops_key: []}
 
     def coverage(self, catalog_build=None, include_comparison=False):
         if catalog_build is not None:

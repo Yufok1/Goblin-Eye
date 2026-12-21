@@ -1,5 +1,46 @@
 """Freshness stays scoped to a market, source, and observation type."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+# Saved auction files whose import state health reports, by importer key prefix.
+_SAVED_AUCTION_FILES = (("ahledger", "local-ahledger"), ("auctionator", "local-auctionator"))
+# File times round-trip through ISO text; ignore sub-millisecond differences.
+_FILE_TIME_TOLERANCE = timedelta(milliseconds=10)
+
+
+def saved_file_states(connection):
+    """Compare each imported auction file on disk with the version last imported.
+
+    The dashboard imports in its own process. A save that has not finished
+    importing is invisible in the database until it commits, so health reads
+    the file time instead of trusting the newest committed scan.
+    """
+    states = {}
+    for prefix, source_key in _SAVED_AUCTION_FILES:
+        for row in connection.execute("""SELECT path,last_modified_at,last_import_at,last_status,last_error
+                FROM watched_files WHERE adapter_key LIKE ? ORDER BY path""", (prefix + "%",)):
+            path = Path(row["path"])
+            state = dict(file=path.name, imported_file_saved_at=row["last_modified_at"],
+                         last_import_at=row["last_import_at"], saved_at=None)
+            try:
+                saved = datetime.fromtimestamp(path.stat().st_mtime, timezone.utc)
+                state["saved_at"] = saved.isoformat()
+            except OSError:
+                saved = None
+            recorded = datetime.fromisoformat(row["last_modified_at"]) if row["last_modified_at"] else None
+            if row["last_status"] == "error":
+                state.update(status="import_error", last_error=row["last_error"],
+                             note="The last import of this file failed; its newer data is not in the database.")
+            elif saved is None:
+                state.update(status="file_unavailable", note="The saved file could not be read from disk.")
+            elif recorded is None or saved > recorded + _FILE_TIME_TOLERANCE:
+                state.update(status="pending_import",
+                             note="The addon saved this file after the last completed import. Newer data is being "
+                                  "imported or waiting; prices and scans can change shortly. Re-query in a few minutes.")
+            else:
+                state.update(status="imported", note="The database holds the file's current saved version.")
+            states.setdefault(source_key, []).append(state)
+    return states
 
 
 def _state(observed_at, observed_date, imported_at, count, stale_hours):
@@ -57,13 +98,27 @@ def evidence_freshness(connection, local_market, stale_hours):
             **_state(row['observed_at'], None, row['imported_at'], row['count'], stale_hours)))
         if row['price_at']:
             prices[(local_market, row['source_key'])] = _state(row['price_at'], None, row['imported_at'], row['count'], stale_hours)
+    files = saved_file_states(connection)
     local_prices = []
     for source in ('local-auctionator', 'local-ahledger'):
         local_prices.append(dict(market_key=local_market, source_key=source,
-            **prices.get((local_market, source), _state(None, None, None, 0, stale_hours))))
+            **prices.get((local_market, source), _state(None, None, None, 0, stale_hours)),
+            saved_files=files.get(source, [])))
     if not listing_scans:
         listing_scans.append(dict(market_key=local_market, source_key='local-ahledger',
             **_state(None, None, None, 0, stale_hours)))
+    from goblin_eye import market_scans
+    local_scans = market_scans.scans(connection, local_market)
+    _, selection = market_scans.choose(local_scans)
+    for entry in listing_scans:
+        if entry['source_key'] != market_scans.SOURCE_KEY:
+            continue
+        entry['saved_files'] = files.get(market_scans.SOURCE_KEY, [])
+        if local_scans:
+            entry['newest_scan_coverage'] = local_scans[0]['coverage']
+            entry['pricing_scan'] = selection
+    pending = [dict(source_key=source, **state) for source, states in files.items()
+               for state in states if state['status'] in ('pending_import', 'import_error')]
     references = [dict(market_key=market, source_key=source, **value)
                   for (market, source), value in prices.items() if market != local_market]
     characters = []
@@ -73,5 +128,9 @@ def evidence_freshness(connection, local_market, stale_hours):
         characters.append(dict(name=row['name'], character_key=row['character_key'],
             **_state(row['captured_at'], None, row['imported_at'], 1, stale_hours)))
     return dict(local_prices=local_prices, local_listing_scans=listing_scans,
+                pending_auction_imports=pending,
                 public_references=references, characters=characters[:100], characters_truncated=len(characters)>100,
-                interpretation='Import time never establishes observation freshness. Date-only prices have unknown intraday age. Public reference markets cannot establish local pricing readiness.')
+                interpretation='Import time never establishes observation freshness. Date-only prices have unknown intraday age. '
+                    'Public reference markets cannot establish local pricing readiness. pending_auction_imports lists saved '
+                    'auction files newer than their last completed import: newer scans are not queryable yet. '
+                    'pricing_scan names the scan prices come from; a newer scan suspected of being cut off is skipped.')

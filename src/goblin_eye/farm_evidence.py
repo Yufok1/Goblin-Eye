@@ -3,8 +3,8 @@ import json
 from collections import defaultdict
 from math import floor, isfinite
 
-from goblin_eye.ingestion.questiedb import AREA_MAP_FILE, SOURCE_KEY, parse_area_maps
-from goblin_eye.world_labels import ZONE_NAMES
+from goblin_eye.ingestion.questiedb import SOURCE_KEY
+from goblin_eye import zone_labels
 
 
 def player_faction(c, requested=None):
@@ -40,14 +40,14 @@ def world_evidence(c, faction, npc_id=None, zone=None, cluster_radius=None, cand
         ORDER BY d.id DESC LIMIT 1""", (SOURCE_KEY,)).fetchone()
     if not dataset:
         return {}, None
-    zone_maps = {k for k,v in ZONE_NAMES.items() if zone and zone.strip().casefold() in v.casefold()}
-    area_maps = {}
-    if zone_maps:
-        sha = json.loads(dataset["manifest_json"]).get(AREA_MAP_FILE, {}).get("sha256")
-        doc = c.execute("SELECT body FROM source_documents WHERE source_id=? AND sha256=?",
-                        (dataset["source_id"],sha)).fetchone()
-        if doc:
-            area_maps = parse_area_maps(doc[0])
+    zone_maps = set(zone_labels.zone_maps(c, zone)) if zone else set()
+    area_maps = zone_labels.labels(c)["area_maps"]
+    places = {}
+
+    def place(area):
+        if area not in places:
+            places[area] = zone_labels.place(c, area)
+        return places[area]
     sql = """SELECT entity_id,json_extract(attributes_json,'$.spawns_by_area') points,
         json_extract(attributes_json,'$.friendly_to') friendly,
         json_extract(attributes_json,'$.enemy_group_mask') enemy_mask FROM world_entity_facts
@@ -89,12 +89,17 @@ def world_evidence(c, faction, npc_id=None, zone=None, cluster_radius=None, cand
             friendly_to=friendly, friendly_for_player=blocked, dataset_id=dataset["id"],
             reaction_status=reaction, enemy_group_mask=mask)
         info = evidence[r["entity_id"]]
+        info["zones"] = sorted({place(area)["zone_name"] for area in areas} - {None})
         if cluster_radius is not None:
-            info.update(cluster_radius_map_pct=cluster_radius, tightest_cluster=cluster(by_area, cluster_radius))
+            best = cluster(by_area, cluster_radius)
+            if best:
+                best.update({k: v for k, v in place(best["area_id"]).items() if v is not None})
+            info.update(cluster_radius_map_pct=cluster_radius, tightest_cluster=best)
         if coordinate_page is not None:
             offset, limit = coordinate_page
             points = [(area,x,y) for area in sorted(by_area) for x,y in by_area[area]]
-            info.update(coordinates=[dict(area_id=a,x=x,y=y) for a,x,y in points[offset:offset+limit]],
+            info.update(coordinates=[dict(area_id=a,x=x,y=y,**{k: v for k, v in place(a).items() if v is not None})
+                                     for a,x,y in points[offset:offset+limit]],
                         next_coordinate_offset=offset+limit if offset+limit<count else None)
     return evidence, dataset["id"]
 

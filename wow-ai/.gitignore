@@ -4,6 +4,7 @@ bridge/transcripts.json
 bridge/speech-settings.json
 bridge/neural-voice.json
 bridge/*.log
+bridge/*.log.[0-9]*
 bridge/*.lock*
 bridge/tmp/
 bridge/research/

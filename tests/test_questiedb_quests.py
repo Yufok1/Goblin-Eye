@@ -6,6 +6,7 @@ import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from goblin_eye.farm_evidence import world_evidence
 from goblin_eye.ingestion.questiedb import QuestieDbAdapter, AREA_MAP_FILE
 from goblin_eye.repository import Database
 from goblin_eye.research_queries import ResearchQueries
@@ -86,5 +87,28 @@ class QuestImportTests(unittest.TestCase):
         self.assertIsNone(quest['name'])
         self.assertEqual(quest['attributes']['required_level'],18)
         self.assertEqual(quest['attributes']['metadata_status'],'missing_name')
+
+    def test_forever_zone_names_come_from_area_comments(self):
+        (self.root/AREA_MAP_FILE).write_text('ZoneDB.private.areaIdToUiMapId = [[return {\n'
+            '    [400] = 1441,\n    [16591] = 2548, -- Riverglades\n'
+            '    [16723] = 2548, -- Sunnyglade -> Riverglades\n}]]')
+        self.rows['Npc-IDS']=[30]
+        self.rows['Npc-30-S']={1:'Fixture Prowler',4:40,5:41,9:16723,'p':64}
+        self.rows['Npc-30-7']={16723:[[20,30],[21,31]]}
+        self.write()
+        QuestieDbAdapter().import_file(self.db,self.root)
+        q=ResearchQueries(self.db)
+        found=q.world(entity_type='npc',zone='Riverglades')
+        self.assertEqual(found['total'],1)
+        self.assertEqual(found['records'][0]['zone_name'],'Riverglades')
+        self.assertIsNone(found['dungeon_filter_scope'])
+        self.assertEqual(q.world(entity_type='npc',query='Riverglades')['total'],1)
+        with self.db.transaction() as c:
+            evidence,_=world_evidence(c,'horde',npc_id=30,zone='Riverglades',cluster_radius=2,coordinate_page=(0,5))
+        info=evidence[30]
+        self.assertEqual(info['zones'],['Riverglades'])
+        self.assertEqual((info['tightest_cluster']['zone_name'],info['tightest_cluster']['area_name']),
+                         ('Riverglades','Sunnyglade'))
+        self.assertEqual(info['coordinates'][0]['area_name'],'Sunnyglade')
 
 if __name__=='__main__': unittest.main()

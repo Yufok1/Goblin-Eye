@@ -224,7 +224,7 @@ class MobValuationTest(unittest.TestCase):
             self.assertEqual(adapter.import_file(self.database, path).snapshots, 1)
 
         import_scan(1795733800, [f"{COMMODITY}:1:22:0:1"])
-        import_scan(1795733818, [f"{COMMODITY}:2:60:0:1", f"{COMMODITY}:4:116:0:1",
+        import_scan(1795733818, [f"{COMMODITY}:2:60:0:1", f"{COMMODITY}:4:116:0:1", f"{COMMODITY}:3:93:0:1",
                                  f"{COMMODITY}:1:0:1:1", f"{ITEM_ID}:1:10000:0:1"])
         arguments = {"unit_basis": "community", "npc_id": NPC_ID, "ask_market": "wow-forever", "ask_source": "local-ahledger"}
         value = self.mcp._call("get_mob_valuation", arguments)
@@ -238,15 +238,36 @@ class MobValuationTest(unittest.TestCase):
         self.assertEqual(quote["snapshot_id"], depth["snapshot"]["id"])
         self.assertEqual(quote["observed_at"], depth["snapshot"]["captured_at"])
         self.assertEqual(quote["source_key"], "local-ahledger")
-        self.assertEqual(quote["available_quantity"], 6)
+        self.assertEqual(quote["available_quantity"], 9)
+        self.assertEqual(quote["ask_basis"], "cheapest_listing")
         self.assertEqual(quote["bid_only_listings"], 1)
         self.assertEqual(self.mcp._call("get_price_history", {"item_id": COMMODITY,
             "market_key": "wow-forever", "source_key": "local-ahledger"})["total"], 0)
 
+        # No priced listing now: the older full-size scan with 3+ listings sets the ask.
         import_scan(1795733900, [f"{COMMODITY}:1:0:1:1"])
         reagent = self.mcp._call("get_mob_valuation", arguments)["records"][1]
+        self.assertEqual(reagent["unit_value_copper"], 29)
+        self.assertEqual(reagent["price_evidence"]["ask_basis"], "median_of_recent_full_size_scans")
+        self.assertEqual(reagent["price_evidence"]["history_samples"][0]["snapshot_id"], quote["snapshot_id"])
+
+    def test_local_ahledger_ask_needs_three_priced_listings(self):
+        DropTablesAdapter().import_file(self.database, self.shared())
+        self.import_vendor_catalog()
+        path = self.root / "AHledger.lua"
+        scan = {"realm": "Fixture Realm", "faction": "Horde", "region": "us", "addon": "0.15.1",
+                "build": BUILD, "ts": 1795733818, "full": True, "count": 2,
+                "data": f"{COMMODITY}:2:600:0:1;{COMMODITY}:1:310:0:1"}
+        fields = ",".join(f"[{json.dumps(key)}]={json.dumps(value)}" for key, value in scan.items())
+        path.write_text('AHledgerDB = {\n["version"] = 2,\n["scans"] = {{' + fields + '}}\n}', encoding="utf-8")
+        LocalAHLedgerAdapter().import_file(self.database, path)
+        reagent = self.mcp._call("get_mob_valuation", {"unit_basis": "community", "npc_id": NPC_ID,
+            "ask_market": "wow-forever", "ask_source": "local-ahledger"})["records"][1]
         self.assertEqual(reagent["unit_value_copper"], 20)
-        self.assertEqual(reagent["ask_status"], "no_matching_dated_quote")
+        self.assertEqual(reagent["ask_status"], "thin_supply")
+        self.assertEqual(reagent["ask_evidence"]["buyout_listings"], 2)
+        depth = self.mcp._call("get_market_depth", {"item_id": COMMODITY, "market_key": "wow-forever"})
+        self.assertIn("price_note", depth)
 
     def test_world_ranking_filters_before_pagination_and_matches_detail(self):
         higher = NPC_ID + 1

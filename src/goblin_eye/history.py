@@ -143,6 +143,7 @@ class MarketHistory:
                 'Omit it for unfiltered history, or choose a label from get_history_coverage.')
 
     def scans(self, market_key, limit=50, offset=0):
+        from goblin_eye import market_scans
         text(market_key,'market_key'); integer(limit,'limit',1,500); integer(offset,'offset')
         with self.database.transaction() as c:
             total=c.execute('SELECT count(*) FROM snapshots s JOIN markets m ON m.id=s.market_id WHERE m.market_key=?',(market_key,)).fetchone()[0]
@@ -151,7 +152,19 @@ class MarketHistory:
                 (SELECT count(*) FROM listings l WHERE l.snapshot_id=s.id) legacy_listing_count
                 FROM snapshots s JOIN markets m ON m.id=s.market_id JOIN sources so ON so.id=s.source_id
                 WHERE m.market_key=? ORDER BY s.captured_at DESC,s.id DESC LIMIT ? OFFSET ?''',(market_key,limit,offset)).fetchall()
-        return dict(market_key=market_key,records=[dict(r) for r in rows],total=total,limit=limit,offset=offset)
+            local = market_scans.scans(c, market_key)
+        _, selection = market_scans.choose(local)
+        coverage = {scan['id']: scan['coverage'] for scan in local}
+        records = []
+        for row in rows:
+            record = dict(row)
+            if record['id'] in coverage:
+                record['coverage'] = coverage[record['id']]
+            records.append(record)
+        return dict(market_key=market_key,records=records,total=total,limit=limit,offset=offset,
+                    pricing_scan=selection,
+                    coverage_rule=market_scans.RULES['scan_rule'] + ' is_complete stays 0: no scan is independently '
+                    'verified complete. source_complete_claim is the addon claim and is set even on cut-off scans.')
 
     def points(self,item_id,market_key,limit=100,offset=0,start=None,end=None,item_key=None,period=None,source_key=None):
         integer(item_id,'item_id',1);text(market_key,'market_key');integer(limit,'limit',1,500);integer(offset,'offset')
@@ -184,15 +197,19 @@ class MarketHistory:
             if item_key not in (None,str(item_id)):
                 raise ValueError('Local scans have base item IDs only')
             series=self.local_series(item_id,market_key,start,end,500,period)
-            records=[r for r in series['records'] if r['minimum_copper'] is not None]
+            # A cut-off scan only misses listings, so its minimum is biased high.
+            partial=[r['snapshot_id'] for r in series['records'] if r['coverage_status']=='suspected_partial']
+            records=[r for r in series['records'] if r['minimum_copper'] is not None and r['coverage_status']!='suspected_partial']
             values=[r['minimum_copper'] for r in records]
             sufficient=len(values)>=minimum_samples and not series['truncated'] and len({r['game_build'] for r in records})==1 and len({r['observed_at'] for r in records})==len(records)
             return dict(status='ok' if sufficient else 'insufficient_evidence',method='median of per-scan observed unit minima',
                 reference_copper=median(values) if sufficient else None,sample_count=len(values),
                 observed_range_copper=[min(values),max(values)] if values else None,
-                snapshot_ids=[r['snapshot_id'] for r in records],market_key=market_key,item_id=item_id,
+                snapshot_ids=[r['snapshot_id'] for r in records],excluded_partial_snapshot_ids=partial,
+                market_key=market_key,item_id=item_id,
                 start=start,end=end,source_key=source_key,economic_period=period,
-                limitations=series['limitations']+['Equal weight per saved scan. A reference is not a sale prediction. No cross-build pooling.'])
+                limitations=series['limitations']+['Equal weight per saved scan. A reference is not a sale prediction. No cross-build pooling.',
+                    'Scans suspected of being cut off are excluded: their minima are biased high.'])
         page=self.points(item_id,market_key,500,0,start,end,item_key,period,source_key)
         records=[r for r in page['records'] if r['granularity']=='source_table' and r['minimum_copper'] is not None and r['minimum_copper']>0]
         identities={(r['item_key'],r['game_build']) for r in records}
@@ -216,10 +233,12 @@ class MarketHistory:
         for value,op in ((start,'>='),(end,'<=')):
             if value: where.append('s.captured_at'+op+'?');args.append(timestamp(value))
         if start and end and timestamp(start)>timestamp(end): raise ValueError('start must precede end')
+        from goblin_eye import market_scans
         with self.database.transaction() as c:
             scans=c.execute('''SELECT s.* FROM snapshots s JOIN markets m ON m.id=s.market_id
                 JOIN sources so ON so.id=s.source_id WHERE '''+' AND '.join(where)+
                 ' ORDER BY s.captured_at DESC,s.id DESC LIMIT ?',(*args,limit+1)).fetchall()
+            coverage={scan['id']:scan['coverage'] for scan in market_scans.scans(c,market_key)}
             records=[]
             for scan in scans[:limit]:
                 rows=c.execute('''SELECT quantity,buyout_copper FROM auction_rows WHERE snapshot_id=? AND item_id=?
@@ -235,10 +254,13 @@ class MarketHistory:
                     economic_period=scan['economic_period'],listing_count=len(rows),listed_units=sum(r['quantity'] for r in rows),buyout_units=units,
                     bid_only_listings=len(rows)-len(buyouts),minimum_copper=buyouts[0]['buyout_copper']/buyouts[0]['quantity'] if buyouts else None,
                     quantity_weighted_median_copper=weighted,is_complete=bool(scan['is_complete']),
+                    coverage_status=coverage.get(scan['id'],{}).get('status'),
                     absence='not_observed' if not rows else None))
         return dict(item_id=item_id,market_key=market_key,records=records,truncated=len(scans)>limit,
                     limitations=['Listed supply is not sales or liquidity. Missing rows do not prove zero supply.',
                         'Completeness and economic period are unverified. Gear variants and persistent auction IDs unavailable.',
+                        'coverage_status compares each scan with its neighbours; a suspected_partial scan misses listings, '
+                        'so its minimum can be far too high and its supply too low.',
                         'Quantity-weighted median is the first unit-price level reaching half the buyout units.'])
 
     def compare(self,item_id,market_key,before_id,after_id):
@@ -252,7 +274,12 @@ class MarketHistory:
         if before['snapshot']['game_build']!=after['snapshot']['game_build']: raise ValueError('Choose snapshots from the same build')
         if before['snapshot']['captured_at']>=after['snapshot']['captured_at']: raise ValueError('Before must precede after')
         keys=('listing_count','listed_units','buyout_units','bid_only_listings')
+        partial=[s['id'] for s in (before['snapshot'],after['snapshot']) if s['coverage']['status']=='suspected_partial']
+        limitations=['Net differences between observed scans; not matched auction events, sales, or measured consumption. Completeness unverified.']
+        if partial:
+            limitations.append(f'Snapshot(s) {partial} are suspected of being cut off: missing rows look like '
+                               'disappeared listings. Do not read these changes as sales.')
         return dict(before_snapshot=before['snapshot'],after_snapshot=after['snapshot'],
             before=before['totals'],after=after['totals'],
             observed_net_changes={k:after['totals'][k]-before['totals'][k] for k in keys},
-            limitations=['Net differences between observed scans; not matched auction events, sales, or measured consumption. Completeness unverified.'])
+            suspected_partial_snapshot_ids=partial,limitations=limitations)
