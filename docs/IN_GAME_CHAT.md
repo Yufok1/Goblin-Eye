@@ -213,6 +213,23 @@ data are private. Do not post them in bug reports or include them in shared ZIPs
   tool approval or delivery problem is shown where it can be identified.
 - **Agent missing / no reply:** check the bridge banner, run/log into that CLI
   manually in `Goblin-Eye-Chat`, and reconnect. A chat can select another agent.
+- **Codex stalls on a local file read on Windows:** check the dated sandbox log
+  under `data/runtime/home/.codex/.sandbox/` (relative to your Goblin Eye folder
+  with default storage). `sandbox setup marker missing or incompatible` means
+  the private Codex profile needs Windows sandbox setup. From the Goblin Eye
+  folder, open that profile interactively with:
+
+  ```powershell
+  node wow-ai/bridge/agent-profile.js codex -C .\Goblin-Eye-Chat --sandbox read-only
+  ```
+
+  Complete the Codex sandbox setup if prompted. If setup reports an error,
+  verify a read-only shell command in that same profile, such as
+  `(Get-Content -LiteralPath ..\START-HERE.md).Count`. Once it succeeds, stop
+  the stalled WoWAI request if it is still pending and resend it. Live chat
+  mode receives the new request immediately. SavedVariables mode uses its usual
+  `/reload`. The Goblin Eye research tools remain read-only.
+  [Codex Windows sandbox troubleshooting](https://learn.chatgpt.com/docs/windows/windows-sandbox#troubleshooting-and-faq)
 - **MCP missing:** run setup, then start the CLI in the chat folder and approve
   project trust. Existing global servers belong to you; review conflicting
   duplicate `goblin_eye`/`goblin-eye` definitions in your client.
